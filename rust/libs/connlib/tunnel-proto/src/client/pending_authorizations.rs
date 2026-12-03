@@ -1,12 +1,14 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     net::{IpAddr, SocketAddr},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use connlib_model::ResourceId;
+use fast_random_state::FastRandomState;
 use ip_packet::IpPacket;
 use itertools::Itertools as _;
+use jiff::{SignedDuration, Timestamp};
 use ringbuffer::{AllocRingBuffer, RingBuffer as _};
 
 use crate::{dns, unique_packet_buffer::UniquePacketBuffer};
@@ -17,7 +19,9 @@ use crate::{dns, unique_packet_buffer::UniquePacketBuffer};
 /// authorization is granted.
 #[derive(Default)]
 pub struct PendingAuthorizations {
-    inner: BTreeMap<AuthorizationTarget, PendingAuthorization>,
+    inner: HashMap<AuthorizationTarget, PendingAuthorization, FastRandomState>,
+    /// The position the next new entry gets, so removed entries come back in creation order.
+    next_position: u64,
 
     authorization_requests: VecDeque<AuthorizationRequest>,
 }
@@ -71,7 +75,7 @@ impl PendingAuthorizations {
         &mut self,
         request: AuthorizationRequest,
         trigger: impl Into<Trigger>,
-        now: Instant,
+        now: Timestamp,
     ) {
         if request.is_empty() {
             return;
@@ -107,22 +111,22 @@ impl PendingAuthorizations {
         &mut self,
         affected: &BTreeSet<ResourceId>,
     ) -> Vec<PendingAuthorization> {
-        let removed = self.inner.extract_if(.., |target, pending| {
+        let removed = self.inner.extract_if(|target, pending| {
             // NoAuthorization carries no destination to re-route. Preserve its
             // request and retry state until traffic supplies that information.
             (pending.packets.len() > 0 || !pending.dns_queries.is_empty())
                 && matches!(target, AuthorizationTarget::Resources(resources)
                     if resources.iter().any(|id| affected.contains(id)))
-        }).collect::<BTreeMap<_, _>>();
+        }).collect::<HashMap<_, _, FastRandomState>>();
         self.authorization_requests.retain(|request| !removed.contains_key(&request.target()));
-        removed.into_values().collect()
+        removed.into_values().sorted_by_key(|pending| pending.position).collect()
     }
 
     /// Removes pending device requests that named `pool` among their candidates.
     pub fn remove_device_authorizations_for_pool(&mut self, pool: ResourceId) {
         let removed_addrs = self
             .inner
-            .extract_if(.., |target, pending| {
+            .extract_if(|target, pending| {
                 matches!(target, AuthorizationTarget::Device { .. })
                     && pending.device_pools.contains(&pool)
             })
@@ -130,7 +134,7 @@ impl PendingAuthorizations {
                 AuthorizationTarget::Device { addr } => Some(addr),
                 AuthorizationTarget::Resources(_) => None,
             })
-            .collect::<BTreeSet<_>>();
+            .collect::<HashSet<_, FastRandomState>>();
 
         if removed_addrs.is_empty() {
             return;
@@ -163,13 +167,15 @@ impl PendingAuthorizations {
         self.authorization_requests.pop_front()
     }
 
+    /// Removes the entries matching `f`, oldest first, so their buffered packets go out in arrival order.
     fn remove_matching<'a>(
         &'a mut self,
         mut f: impl FnMut(&AuthorizationTarget) -> bool + 'a,
     ) -> impl Iterator<Item = PendingAuthorization> + 'a {
         self.inner
-            .extract_if(.., move |target, _| f(target))
+            .extract_if(move |target, _| f(target))
             .map(|(_, pending)| pending)
+            .sorted_by_key(|pending| pending.position)
     }
 
     fn upsert(
@@ -177,13 +183,16 @@ impl PendingAuthorizations {
         target: AuthorizationTarget,
         request: AuthorizationRequest,
         trigger: Trigger,
-        now: Instant,
+        now: Timestamp,
     ) {
         let trigger_name = trigger.name();
 
         let pending = self.inner.entry(target).or_insert_with(|| {
+            let position = self.next_position;
+            self.next_position += 1;
+
             // Insert with a negative time to ensure we instantly send a request.
-            PendingAuthorization::new(now - Duration::from_secs(10))
+            PendingAuthorization::new(now - Duration::from_secs(10), position)
         });
 
         if let AuthorizationRequest::Device { pools, .. } = &request {
@@ -194,7 +203,7 @@ impl PendingAuthorizations {
 
         let time_since_last_request = now.duration_since(pending.last_request_sent_at);
 
-        if time_since_last_request < Duration::from_secs(2) {
+        if time_since_last_request < SignedDuration::from_secs(2) {
             tracing::trace!(?time_since_last_request, "Skipping authorization request");
             return;
         }
@@ -208,8 +217,9 @@ impl PendingAuthorizations {
 }
 
 pub struct PendingAuthorization {
-    last_request_sent_at: Instant,
-    device_pools: BTreeSet<ResourceId>,
+    last_request_sent_at: Timestamp,
+    position: u64,
+    device_pools: HashSet<ResourceId, FastRandomState>,
     packets: UniquePacketBuffer,
     dns_queries: AllocRingBuffer<DnsQueryForSite>,
 }
@@ -222,10 +232,11 @@ impl PendingAuthorization {
     /// Thus, we may receive a fair few packets before we can send them.
     const CAPACITY_POW_2: usize = 7; // 2^7 = 128
 
-    fn new(now: Instant) -> Self {
+    fn new(now: Timestamp, position: u64) -> Self {
         Self {
             last_request_sent_at: now,
-            device_pools: BTreeSet::new(),
+            position,
+            device_pools: HashSet::default(),
             packets: UniquePacketBuffer::with_capacity_power_of_2(
                 Self::CAPACITY_POW_2,
                 "pending-authorization",
@@ -300,13 +311,14 @@ mod tests {
 
     use super::*;
 
+    const T0: Timestamp = Timestamp::UNIX_EPOCH;
+
     #[test]
     fn no_authorization_requests_access_without_buffering_traffic() {
         let mut pending = PendingAuthorizations::default();
-        let now = Instant::now();
         let rid = ResourceId::from_u128(1);
 
-        pending.on_not_authorized(resource_request(rid), Trigger::NoAuthorization, now);
+        pending.on_not_authorized(resource_request(rid), Trigger::NoAuthorization, T0);
         assert_eq!(
             pending.poll_authorization_requests(),
             Some(resource_request(rid))
@@ -314,13 +326,13 @@ mod tests {
         pending.on_not_authorized(
             resource_request(rid),
             Trigger::NoAuthorization,
-            now + Duration::from_secs(1),
+            T0 + Duration::from_secs(1),
         );
         assert_eq!(pending.poll_authorization_requests(), None);
         pending.on_not_authorized(
             resource_request(rid),
             Trigger::NoAuthorization,
-            now + Duration::from_secs(2),
+            T0 + Duration::from_secs(2),
         );
         assert_eq!(
             pending.poll_authorization_requests(),
@@ -335,7 +347,7 @@ mod tests {
 
     #[test]
     fn refresh_keeps_unrelated_resource_and_device_requests() {
-        let now = Instant::now();
+        let now = T0;
         let mut pending = PendingAuthorizations::default();
         let dns = ResourceId::from_u128(1);
         let cidr = ResourceId::from_u128(2);
@@ -350,8 +362,26 @@ mod tests {
     }
 
     #[test]
+    fn refresh_preserves_pending_authorization_order() {
+        let mut pending = PendingAuthorizations::default();
+        let first = ResourceId::from_u128(1);
+        let second = ResourceId::from_u128(2);
+        let first_packet = udp_trigger(1);
+        let second_packet = udp_trigger(2);
+        pending.on_not_authorized(resource_request(first), first_packet.clone(), T0);
+        pending.on_not_authorized(resource_request(second), second_packet.clone(), T0);
+
+        let removed = pending.take_resource_authorizations(&BTreeSet::from([first, second]));
+        let packets = removed
+            .into_iter()
+            .flat_map(|entry| entry.into_buffers().0)
+            .collect::<Vec<_>>();
+        assert_eq!(packets, vec![first_packet, second_packet]);
+    }
+
+    #[test]
     fn refresh_keeps_reauthorization_without_buffered_traffic() {
-        let now = Instant::now();
+        let now = T0;
         let mut pending = PendingAuthorizations::default();
         let dns = ResourceId::from_u128(1);
         pending.on_not_authorized(resource_request(dns), Trigger::NoAuthorization, now);
@@ -365,7 +395,7 @@ mod tests {
     #[test]
     fn skips_authorization_request_if_sent_within_last_two_seconds() {
         let mut pending = PendingAuthorizations::default();
-        let mut now = Instant::now();
+        let mut now = T0;
         let rid = ResourceId::from_u128(1);
 
         pending.on_not_authorized(resource_request(rid), udp_trigger(1), now);
@@ -383,7 +413,7 @@ mod tests {
     #[test]
     fn sends_new_request_after_two_seconds() {
         let mut pending = PendingAuthorizations::default();
-        let mut now = Instant::now();
+        let mut now = T0;
         let rid = ResourceId::from_u128(1);
 
         pending.on_not_authorized(resource_request(rid), udp_trigger(1), now);
@@ -411,7 +441,7 @@ mod tests {
         pending.on_not_authorized(
             AuthorizationRequest::Resources(resource_ids.clone()),
             udp_trigger(1),
-            Instant::now(),
+            T0,
         );
 
         assert_eq!(
@@ -425,7 +455,6 @@ mod tests {
     #[test]
     fn throttles_only_identical_candidate_lists() {
         let mut pending = PendingAuthorizations::default();
-        let now = Instant::now();
         let a = ResourceId::from_u128(1);
         let b = ResourceId::from_u128(2);
         let c = ResourceId::from_u128(3);
@@ -434,7 +463,7 @@ mod tests {
             pending.on_not_authorized(
                 AuthorizationRequest::Resources(candidates.clone()),
                 udp_trigger(1),
-                now,
+                T0,
             );
             assert_eq!(
                 pending.poll_authorization_requests(),
@@ -444,7 +473,7 @@ mod tests {
             pending.on_not_authorized(
                 AuthorizationRequest::Resources(candidates),
                 udp_trigger(2),
-                now + Duration::from_secs(1),
+                T0 + Duration::from_secs(1),
             );
             assert_eq!(pending.poll_authorization_requests(), None);
         }
@@ -453,7 +482,6 @@ mod tests {
     #[test]
     fn authorization_drains_all_lists_containing_the_granted_resource() {
         let mut pending = PendingAuthorizations::default();
-        let now = Instant::now();
         let a = ResourceId::from_u128(1);
         let b = ResourceId::from_u128(2);
         let c = ResourceId::from_u128(3);
@@ -462,19 +490,19 @@ mod tests {
         pending.on_not_authorized(
             AuthorizationRequest::Resources(vec![a, b]),
             first_packet.clone(),
-            now,
+            T0,
         );
         pending.on_not_authorized(
             AuthorizationRequest::Resources(vec![c, b]),
             second_packet.clone(),
-            now,
+            T0,
         );
         pending.on_not_authorized(
             AuthorizationRequest::Resources(vec![a, c]),
             udp_trigger(3),
-            now,
+            T0,
         );
-        pending.on_not_authorized(device_request(device_ip()), udp_trigger(4), now);
+        pending.on_not_authorized(device_request(device_ip()), udp_trigger(4), T0);
 
         let drained = pending.remove_resource_authorizations(b);
         let packets = drained
@@ -492,16 +520,15 @@ mod tests {
         let _guard = logging::test("trace");
 
         let mut pending = PendingAuthorizations::default();
-        let now = Instant::now();
         let rid1 = ResourceId::from_u128(1);
         let rid2 = ResourceId::from_u128(2);
 
-        pending.on_not_authorized(resource_request(rid1), udp_trigger(1), now);
+        pending.on_not_authorized(resource_request(rid1), udp_trigger(1), T0);
         assert_eq!(
             pending.poll_authorization_requests(),
             Some(resource_request(rid1))
         );
-        pending.on_not_authorized(resource_request(rid2), udp_trigger(2), now);
+        pending.on_not_authorized(resource_request(rid2), udp_trigger(2), T0);
         assert_eq!(
             pending.poll_authorization_requests(),
             Some(resource_request(rid2))
@@ -511,7 +538,7 @@ mod tests {
     #[test]
     fn skips_device_authorization_request_if_sent_within_last_two_seconds() {
         let mut pending = PendingAuthorizations::default();
-        let mut now = Instant::now();
+        let mut now = T0;
         let ip = device_ip();
 
         pending.on_not_authorized(device_request(ip), udp_trigger(1), now);
@@ -526,7 +553,7 @@ mod tests {
     #[test]
     fn sends_new_device_request_after_two_seconds() {
         let mut pending = PendingAuthorizations::default();
-        let mut now = Instant::now();
+        let mut now = T0;
         let ip = device_ip();
 
         pending.on_not_authorized(device_request(ip), udp_trigger(1), now);
@@ -543,16 +570,15 @@ mod tests {
         let _guard = logging::test("trace");
 
         let mut pending = PendingAuthorizations::default();
-        let now = Instant::now();
         let ip_foo = device_ip();
         let ip_bar = other_device_ip();
 
-        pending.on_not_authorized(device_request(ip_foo), udp_trigger(1), now);
+        pending.on_not_authorized(device_request(ip_foo), udp_trigger(1), T0);
         assert_eq!(
             pending.poll_authorization_requests(),
             Some(device_request(ip_foo))
         );
-        pending.on_not_authorized(device_request(ip_bar), udp_trigger(2), now);
+        pending.on_not_authorized(device_request(ip_bar), udp_trigger(2), T0);
         assert_eq!(
             pending.poll_authorization_requests(),
             Some(device_request(ip_bar))
@@ -562,7 +588,7 @@ mod tests {
     #[test]
     fn remove_device_authorizations_leaves_resource_entries() {
         let mut pending = PendingAuthorizations::default();
-        let mut now = Instant::now();
+        let mut now = T0;
         let rid = ResourceId::from_u128(1);
         let ip = device_ip();
 
@@ -596,7 +622,6 @@ mod tests {
     #[test]
     fn removing_pool_clears_only_device_requests_that_named_it() {
         let mut pending = PendingAuthorizations::default();
-        let now = Instant::now();
         let removed_pool = ResourceId::from_u128(1);
         let remaining_pool = ResourceId::from_u128(2);
         let removed_device = device_ip();
@@ -614,10 +639,10 @@ mod tests {
             pools: vec![remaining_pool],
         };
 
-        pending.on_not_authorized(first_request.clone(), udp_trigger(1), now);
+        pending.on_not_authorized(first_request.clone(), udp_trigger(1), T0);
         assert_eq!(pending.poll_authorization_requests(), Some(first_request));
 
-        let later = now + Duration::from_secs(3);
+        let later = T0 + Duration::from_secs(3);
         pending.on_not_authorized(updated_request.clone(), udp_trigger(2), later);
         pending.on_not_authorized(other_request.clone(), udp_trigger(3), later);
 

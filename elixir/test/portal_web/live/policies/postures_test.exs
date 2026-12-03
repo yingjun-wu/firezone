@@ -24,6 +24,17 @@ defmodule PortalWeb.Policies.PosturesTest do
     assert state.trust_anchors?
   end
 
+  test "a check saved before Sophos joined it is still recognised and upgraded on toggle" do
+    {:ok, check} = Checks.fetch(:disk_encryption)
+    [previous] = check.previous
+    state = Postures.new(:enabled, cast(%{"and" => [expansion(:compliant), previous]}))
+
+    assert Postures.checks(state) == {:ok, [:compliant, :disk_encryption]}
+
+    state = event(state, "postures_toggle_check", %{"name" => "firewall"})
+    assert state.wire == %{"and" => [expansion(:compliant), expansion(:disk_encryption), expansion(:firewall)]}
+  end
+
   test "toggling checks writes their expansions and reads them back" do
     state = Postures.new(:enabled) |> event("postures_toggle_check", %{"name" => "compliant"})
     assert state.wire == expansion(:compliant)
@@ -75,6 +86,25 @@ defmodule PortalWeb.Policies.PosturesTest do
     iru = Postures.new(:enabled, nil, connected: [:iru])
     refute Postures.check_available?(iru, compliant)
     assert Postures.check_available?(iru, encryption)
+  end
+
+  test "custom rules list the provider types they use that are not connected" do
+    custom =
+      cast(%{
+        "or" => [
+          %{"not" => expansion(:compliant)},
+          %{"field" => "sophos.health_overall", "op" => "is", "value" => "good"},
+          expansion(:client_up_to_date)
+        ]
+      })
+
+    assert Postures.new(:enabled, custom, connected: []) |> Postures.unconnected_providers() == [:intune, :sophos]
+    assert Postures.new(:enabled, custom, connected: [:sophos]) |> Postures.unconnected_providers() == [:intune]
+    assert Postures.new(:enabled, custom, connected: [:intune, :sophos]) |> Postures.unconnected_providers() == []
+
+    # Checks are judged one at a time, so they never appear here
+    checks = cast(expansion(:compliant))
+    assert Postures.new(:enabled, checks, connected: []) |> Postures.unconnected_providers() == []
   end
 
   test "maybe_drop_unsupported/2 keeps postures only when enabled" do

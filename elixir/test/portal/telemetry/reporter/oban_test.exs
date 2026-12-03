@@ -39,7 +39,8 @@ defmodule Portal.Telemetry.Reporter.ObanTest do
     end
 
     test "routes Intune device inventory sync exceptions to the Intune error handler" do
-      provider = Portal.IntuneFixtures.intune_posture_provider_fixture()
+      provider =
+        Portal.IntuneFixtures.intune_posture_provider_fixture(synced_at: DateTime.add(DateTime.utc_now(), -2, :hour))
 
       job = %Oban.Job{
         id: 2,
@@ -158,7 +159,8 @@ defmodule Portal.Telemetry.Reporter.ObanTest do
           {Portal.Defender, Portal.DefenderFixtures, :defender_posture_provider_fixture},
           {Portal.Iru, Portal.IruFixtures, :iru_posture_provider_fixture},
           {Portal.Santa, Portal.SantaFixtures, :santa_posture_provider_fixture},
-          {Portal.SentinelOne, Portal.SentinelOneFixtures, :sentinelone_posture_provider_fixture}
+          {Portal.SentinelOne, Portal.SentinelOneFixtures, :sentinelone_posture_provider_fixture},
+          {Portal.Sophos, Portal.SophosFixtures, :sophos_posture_provider_fixture}
         ] do
       @adapter adapter
       @fixtures fixtures

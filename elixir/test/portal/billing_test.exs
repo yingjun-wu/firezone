@@ -151,6 +151,16 @@ defmodule Portal.BillingTest do
   end
 
   describe "can_create_service_accounts?/1" do
+    test "does not count the legacy Gateway actor", %{account: account} do
+      account = update_account(account, %{limits: %{service_accounts_count: 1}})
+
+      legacy_gateway_actor_fixture(account: account)
+      assert can_create_service_accounts?(account) == true
+
+      actor_fixture(type: :service_account, account: account)
+      assert can_create_service_accounts?(account) == false
+    end
+
     test "returns true when service accounts limit is not exceeded", %{account: account} do
       account = update_account(account, %{limits: %{service_accounts_count: 3}})
 
@@ -474,6 +484,200 @@ defmodule Portal.BillingTest do
     end
   end
 
+  describe "plan_type/1" do
+    test "recognizes the Business plan" do
+      assert plan_type("Business") == :business
+      assert plan_type(business_account_fixture()) == :business
+    end
+
+    test "treats Business as a paid plan" do
+      assert paid_plan?(business_account_fixture())
+    end
+  end
+
+  describe "seats_warning_level/2" do
+    defp business_with_seats(limit) do
+      update_account(business_account_fixture(), %{limits: %{monthly_active_users_count: limit}})
+    end
+
+    test "is :clear with more than 10% of seats remaining" do
+      assert seats_warning_level(business_with_seats(100), 89) == :clear
+    end
+
+    test "is :clear at exactly 10% remaining" do
+      assert seats_warning_level(business_with_seats(100), 90) == :clear
+    end
+
+    test "is :approaching with fewer than 10% of seats remaining" do
+      assert seats_warning_level(business_with_seats(100), 91) == :approaching
+      assert seats_warning_level(business_with_seats(100), 99) == :approaching
+    end
+
+    test "is :at_limit when every seat is used" do
+      assert seats_warning_level(business_with_seats(100), 100) == :at_limit
+    end
+
+    test "is :over when the limit is exceeded" do
+      assert seats_warning_level(business_with_seats(100), 101) == :over
+    end
+
+    test "is nil when there is no seat limit" do
+      assert seats_warning_level(business_with_seats(nil), 5) == nil
+    end
+
+    test "is nil for plans other than Business and Enterprise" do
+      account =
+        update_account(team_account_fixture(), %{limits: %{monthly_active_users_count: 10}})
+
+      assert seats_warning_level(account, 10) == nil
+    end
+
+    test "warns Enterprise accounts too" do
+      account =
+        update_account(account_fixture(), %{
+          metadata: %{stripe: %{product_name: "Enterprise"}},
+          limits: %{monthly_active_users_count: 10}
+        })
+
+      assert seats_warning_level(account, 10) == :at_limit
+    end
+  end
+
+  describe "connected_devices_limit_reached?/3" do
+    setup do
+      account = update_account(account_fixture(), %{limits: %{connected_devices_per_actor: 2}})
+      actor = actor_fixture(account: account, type: :account_user)
+      %{account: account, actor: actor}
+    end
+
+    defp connect_device(account, actor) do
+      device = client_fixture(account: account, actor: actor)
+      :ok = Portal.Presence.Devices.connect(device, Ecto.UUID.generate())
+      device
+    end
+
+    test "is false below the limit", %{account: account, actor: actor} do
+      connect_device(account, actor)
+
+      refute connected_devices_limit_reached?(account, actor.id, Ecto.UUID.generate())
+    end
+
+    test "is true at the limit", %{account: account, actor: actor} do
+      connect_device(account, actor)
+      connect_device(account, actor)
+
+      assert connected_devices_limit_reached?(account, actor.id, Ecto.UUID.generate())
+    end
+
+    test "never counts the device itself", %{account: account, actor: actor} do
+      connect_device(account, actor)
+      device = connect_device(account, actor)
+
+      refute connected_devices_limit_reached?(account, actor.id, device.id)
+    end
+
+    test "is always false when the limit is nil (unlimited)", %{account: account, actor: actor} do
+      account = update_account(account, %{limits: %{connected_devices_per_actor: nil}})
+      for _ <- 1..5, do: connect_device(account, actor)
+
+      refute connected_devices_limit_reached?(account, actor.id, Ecto.UUID.generate())
+    end
+  end
+
+  describe "client_seat_restricted?/2" do
+    defp business_account_with_seats(limit) do
+      update_account(business_account_fixture(), %{limits: %{monthly_active_users_count: limit}})
+    end
+
+    defp make_active(account, actor) do
+      client = client_fixture(account: account, actor: actor)
+      client_session_fixture(account: account, actor: actor, client: client)
+    end
+
+    test "does not restrict a new user while seats remain" do
+      account = business_account_with_seats(2)
+      make_active(account, actor_fixture(account: account))
+      new_actor = actor_fixture(account: account)
+
+      refute client_seat_restricted?(account, new_actor.id)
+    end
+
+    test "restricts a new user who would push past the limit" do
+      account = business_account_with_seats(2)
+      make_active(account, actor_fixture(account: account))
+      make_active(account, actor_fixture(account: account))
+      new_actor = actor_fixture(account: account)
+
+      assert client_seat_restricted?(account, new_actor.id)
+    end
+
+    test "does not restrict a new service account while adhoc service accounts remain" do
+      account =
+        update_account(business_account_fixture(), %{
+          limits: %{monthly_active_users_count: 1, adhoc_service_accounts_count: 1}
+        })
+
+      make_active(account, actor_fixture(account: account))
+      new_service_account = actor_fixture(account: account, type: :service_account)
+
+      refute client_seat_restricted?(account, new_service_account.id)
+    end
+
+    test "restricts a new service account when adhoc service accounts and seats are full" do
+      account =
+        update_account(business_account_fixture(), %{
+          limits: %{monthly_active_users_count: 1, adhoc_service_accounts_count: 1}
+        })
+
+      make_active(account, actor_fixture(account: account))
+      make_active(account, actor_fixture(account: account, type: :service_account))
+      new_service_account = actor_fixture(account: account, type: :service_account)
+
+      assert client_seat_restricted?(account, new_service_account.id)
+    end
+
+    test "never restricts an already active user, even when over the limit" do
+      account = business_account_with_seats(1)
+      active = actor_fixture(account: account)
+      make_active(account, active)
+      make_active(account, actor_fixture(account: account))
+
+      refute client_seat_restricted?(account, active.id)
+    end
+
+    test "service accounts take a seat" do
+      account = business_account_with_seats(1)
+      service_account = actor_fixture(account: account, type: :service_account)
+      make_active(account, service_account)
+
+      assert client_seat_restricted?(account, actor_fixture(account: account).id)
+      refute client_seat_restricted?(account, service_account.id)
+
+      assert seats_warning_level(account, 1) == :at_limit
+    end
+
+    test "does not restrict when there is no seat limit" do
+      account = business_account_with_seats(nil)
+      make_active(account, actor_fixture(account: account))
+
+      refute client_seat_restricted?(account, actor_fixture(account: account).id)
+    end
+
+    test "does not restrict other plans" do
+      account =
+        update_account(team_account_fixture(), %{limits: %{monthly_active_users_count: 0}})
+
+      refute client_seat_restricted?(account, actor_fixture(account: account).id)
+    end
+
+    test "seats_limit_exceeded alone does not block sign-in or connect" do
+      account = update_account(business_account_fixture(), %{seats_limit_exceeded: true})
+
+      refute client_sign_in_restricted?(account)
+      refute client_connect_restricted?(account)
+    end
+  end
+
   describe "client_sign_in_restricted?/1" do
     test "returns false when no limits are exceeded", %{account: account} do
       refute client_sign_in_restricted?(account)
@@ -753,7 +957,7 @@ defmodule Portal.BillingTest do
       assert {:ok, _resource} = Portal.Billing.Database.fetch_internet_resource(account)
     end
 
-    test "creates the Your devices pool, the Account owner group and the policy", %{
+    test "creates the My devices pool, the Account owner group and the policy", %{
       account: account
     } do
       Portal.Config.put_env_override(Portal.Billing, enabled: false)
@@ -762,7 +966,7 @@ defmodule Portal.BillingTest do
       assert {:ok, ^account} = Portal.Billing.provision_account(account)
 
       pool = Portal.Repo.get_by!(Portal.Resource, account_id: account.id, type: :device_pool)
-      assert pool.name == "Your devices"
+      assert pool.name == "My devices"
 
       assert pool.device_membership_criteria ==
                Portal.Resource.DeviceMembershipCriteria.own_devices()
@@ -851,32 +1055,55 @@ defmodule Portal.BillingTest do
     end
   end
 
-  describe "on_account_name_or_slug_changed/1" do
+  describe "sync_stripe_customer/1" do
     test "returns :ok when account is not provisioned", %{account: account} do
       account = update_account(account, %{metadata: %{stripe: %{}}})
-      assert :ok = Portal.Billing.on_account_name_or_slug_changed(account)
+      assert :ok = Portal.Billing.sync_stripe_customer(account.id)
     end
 
     test "returns :ok when billing is disabled", %{account: account} do
       Portal.Config.put_env_override(Portal.Billing, enabled: false)
+      account = update_account(account, %{metadata: %{stripe: %{customer_id: "cus_test123"}}})
 
-      account =
-        update_account(account, %{
-          metadata: %{stripe: %{customer_id: "cus_test123"}}
-        })
-
-      assert :ok = Portal.Billing.on_account_name_or_slug_changed(account)
+      assert :ok = Portal.Billing.sync_stripe_customer(account.id)
     end
 
-    test "updates Stripe customer when provisioned and enabled", %{account: account} do
+    test "returns :ok when the account no longer exists" do
+      assert :ok = Portal.Billing.sync_stripe_customer(Ecto.UUID.generate())
+    end
+
+    test "sends only the account ID, name and slug as metadata", %{account: account} do
       account =
         update_account(account, %{
+          slug: "current_slug",
           metadata: %{stripe: %{customer_id: "cus_test123"}}
         })
 
-      Stripe.stub(Stripe.mock_update_customer_endpoint(account))
+      test_pid = self()
 
-      assert :ok = Portal.Billing.on_account_name_or_slug_changed(account)
+      Req.Test.stub(Portal.Billing.Stripe.APIClient, fn conn ->
+        {:ok, body, conn} = Plug.Conn.read_body(conn)
+        send(test_pid, {:customer_update, conn.request_path, URI.decode_query(body)})
+        Req.Test.json(conn, %{"id" => "cus_test123"})
+      end)
+
+      assert :ok = Portal.Billing.sync_stripe_customer(account.id)
+
+      assert_received {:customer_update, "/v1/customers/cus_test123", params}
+      assert params == %{
+               "metadata[account_id]" => account.id,
+               "metadata[account_name]" => account.name,
+               "metadata[account_slug]" => "current_slug"
+             }
+    end
+
+    test "returns an error when Stripe fails, so the job retries", %{account: account} do
+      account = update_account(account, %{metadata: %{stripe: %{customer_id: "cus_test123"}}})
+      Req.Test.stub(Portal.Billing.Stripe.APIClient, fn conn -> Plug.Conn.send_resp(conn, 500, "{}") end)
+
+      capture_log(fn ->
+        assert {:error, :retry_later} = Portal.Billing.sync_stripe_customer(account.id)
+      end)
     end
   end
 
@@ -942,7 +1169,7 @@ defmodule Portal.BillingTest do
       assert Portal.Billing.Database.count_users_for_account(account) == 1
     end
 
-    test "excludes service accounts", %{account: account} do
+    test "includes service accounts", %{account: account} do
       actor_fixture(type: :account_user, account: account)
       actor_fixture(type: :service_account, account: account)
 
@@ -1016,7 +1243,38 @@ defmodule Portal.BillingTest do
     end
   end
 
-  describe "Database.count_1m_active_users_for_account/1" do
+  describe "monthly_active_usage/1" do
+    test "splits active service accounts between ad hoc ones and seats", %{account: account} do
+      account = update_account(account, %{limits: %{adhoc_service_accounts_count: 2}})
+
+      for type <- [:account_user, :service_account, :service_account, :service_account] do
+        actor = actor_fixture(type: type, account: account)
+        client = client_fixture(account: account, actor: actor)
+        client_session_fixture(account: account, actor: actor, client: client)
+      end
+
+      assert Portal.Billing.monthly_active_usage(account) == %{seats: 2, adhoc_service_accounts: 2}
+    end
+
+    test "counts no ad hoc service accounts without the add-on", %{account: account} do
+      actor = actor_fixture(type: :service_account, account: account)
+      client = client_fixture(account: account, actor: actor)
+      client_session_fixture(account: account, actor: actor, client: client)
+
+      assert Portal.Billing.monthly_active_usage(account) == %{seats: 1, adhoc_service_accounts: 0}
+    end
+  end
+
+  describe "count_monthly_active_users/1" do
+    test "never counts the legacy Gateway actor", %{account: account} do
+      actor = legacy_gateway_actor_fixture(account: account)
+      client = client_fixture(account: account, actor: actor)
+      client_session_fixture(account: account, actor: actor, client: client)
+
+      assert Portal.Billing.count_monthly_active_users(account) == 0
+      assert Portal.Billing.monthly_active_usage(account) == %{seats: 0, adhoc_service_accounts: 0}
+    end
+
     test "counts distinct active users within last month", %{account: account} do
       actor1 = actor_fixture(type: :account_user, account: account)
       actor2 = actor_fixture(type: :account_admin_user, account: account)
@@ -1027,7 +1285,7 @@ defmodule Portal.BillingTest do
       client_session_fixture(account: account, actor: actor1, client: client1)
       client_session_fixture(account: account, actor: actor2, client: client2)
 
-      assert Portal.Billing.Database.count_1m_active_users_for_account(account) == 2
+      assert Portal.Billing.count_monthly_active_users(account) == 2
     end
 
     test "counts user only once even with multiple clients", %{account: account} do
@@ -1039,7 +1297,25 @@ defmodule Portal.BillingTest do
       client_session_fixture(account: account, actor: actor, client: client1)
       client_session_fixture(account: account, actor: actor, client: client2)
 
-      assert Portal.Billing.Database.count_1m_active_users_for_account(account) == 1
+      assert Portal.Billing.count_monthly_active_users(account) == 1
+    end
+
+    test "counts each actor seen on a device", %{account: account} do
+      owner = actor_fixture(type: :account_user, account: account)
+      other = actor_fixture(type: :account_user, account: account)
+      client = client_fixture(account: account, actor: owner)
+      client_session_fixture(account: account, actor: owner, client: client)
+      now = DateTime.utc_now()
+
+      Repo.insert!(%Portal.DeviceActor{
+        account_id: account.id,
+        device_id: client.id,
+        actor_id: other.id,
+        first_seen_at: now,
+        last_seen_at: now
+      })
+
+      assert Portal.Billing.count_monthly_active_users(account) == 2
     end
 
     test "excludes users not seen in last month", %{account: account} do
@@ -1053,19 +1329,14 @@ defmodule Portal.BillingTest do
       # Actor2 seen more than a month ago
       client2 = client_fixture(account: account, actor: actor2)
 
-      session =
-        client_session_fixture(
-          account: account,
-          actor: actor2,
-          client: client2
-        )
+      client_session_fixture(
+        account: account,
+        actor: actor2,
+        client: client2,
+        inserted_at: DateTime.add(DateTime.utc_now(), -35, :day)
+      )
 
-      # Backdate the session to more than a month ago
-      session
-      |> Ecto.Changeset.change(last_seen_at: DateTime.add(DateTime.utc_now(), -35, :day))
-      |> Repo.update!()
-
-      assert Portal.Billing.Database.count_1m_active_users_for_account(account) == 1
+      assert Portal.Billing.count_monthly_active_users(account) == 1
     end
 
     test "excludes disabled users", %{account: account} do
@@ -1077,10 +1348,10 @@ defmodule Portal.BillingTest do
       client_session_fixture(account: account, actor: actor, client: client1)
       client_session_fixture(account: account, actor: disabled_actor, client: client2)
 
-      assert Portal.Billing.Database.count_1m_active_users_for_account(account) == 1
+      assert Portal.Billing.count_monthly_active_users(account) == 1
     end
 
-    test "excludes service accounts", %{account: account} do
+    test "includes service accounts", %{account: account} do
       user = actor_fixture(type: :account_user, account: account)
       service_account = actor_fixture(type: :service_account, account: account)
 
@@ -1089,12 +1360,38 @@ defmodule Portal.BillingTest do
       client_session_fixture(account: account, actor: user, client: client1)
       client_session_fixture(account: account, actor: service_account, client: client2)
 
-      # Only the user should be counted, not the service account
-      assert Portal.Billing.Database.count_1m_active_users_for_account(account) == 1
+      # Service accounts take a seat too
+      assert Portal.Billing.count_monthly_active_users(account) == 2
     end
 
     test "returns 0 for account with no active users", %{account: account} do
-      assert Portal.Billing.Database.count_1m_active_users_for_account(account) == 0
+      assert Portal.Billing.count_monthly_active_users(account) == 0
+    end
+
+    test "service accounts take a seat only beyond adhoc_service_accounts_count", %{account: account} do
+      account = update_account(account, %{limits: %{adhoc_service_accounts_count: 1}})
+
+      for type <- [:account_user, :service_account, :service_account] do
+        actor = actor_fixture(type: type, account: account)
+        client = client_fixture(account: account, actor: actor)
+        client_session_fixture(account: account, actor: actor, client: client)
+      end
+
+      assert Portal.Billing.count_monthly_active_users(account) == 2
+    end
+
+    test "service accounts never take a seat with unlimited adhoc_service_accounts_count", %{
+      account: account
+    } do
+      account = update_account(account, %{limits: %{adhoc_service_accounts_count: nil}})
+
+      for type <- [:account_user, :service_account] do
+        actor = actor_fixture(type: type, account: account)
+        client = client_fixture(account: account, actor: actor)
+        client_session_fixture(account: account, actor: actor, client: client)
+      end
+
+      assert Portal.Billing.count_monthly_active_users(account) == 1
     end
   end
 

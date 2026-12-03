@@ -15,6 +15,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
 import android.provider.Settings
+import androidx.core.content.ContextCompat
 import com.google.android.gms.tasks.Tasks
 import com.google.firebase.installations.FirebaseInstallations
 import com.squareup.moshi.Moshi
@@ -30,7 +31,6 @@ import dev.firezone.android.core.data.isEnabled
 import dev.firezone.android.core.x509.X509Identity
 import dev.firezone.android.core.x509.X509IdentityException
 import dev.firezone.android.tunnel.model.Cidr
-import dev.firezone.android.tunnel.model.ConnectedDevice
 import dev.firezone.android.tunnel.model.Resource
 import dev.firezone.android.tunnel.model.Site
 import dev.firezone.android.tunnel.model.isInternetResource
@@ -131,24 +131,21 @@ class TunnelService : VpnService() {
 
     private val _serviceState = MutableStateFlow(State.DOWN)
     private val _resourcesState = MutableStateFlow<List<Resource>>(emptyList())
-    private val _connectedDevicesState = MutableStateFlow<List<ConnectedDevice>>(emptyList())
     private val _actorNameState = MutableStateFlow<String?>(null)
 
-    // A `StateFlow` replays its current value to every new collector, so a newly bound SessionActivity catches up on its own.
+    // Not persisted, so it lasts as long as this service and is re-applied to every session it opens.
+    private val _forceRelayedConnections = MutableStateFlow(false)
+
+    // A `StateFlow` replays its current value to every new collector, so a newly bound session screen catches up on its own.
     val serviceState: StateFlow<State> = _serviceState.asStateFlow()
     val resourcesState: StateFlow<List<Resource>> = _resourcesState.asStateFlow()
-    val connectedDevicesState: StateFlow<List<ConnectedDevice>> = _connectedDevicesState.asStateFlow()
     val actorNameState: StateFlow<String?> = _actorNameState.asStateFlow()
+    val forceRelayedConnections: StateFlow<Boolean> = _forceRelayedConnections.asStateFlow()
 
     var tunnelResources: List<Resource>
         get() = _resourcesState.value
         set(value) {
             _resourcesState.value = value
-        }
-    var tunnelConnectedDevices: List<ConnectedDevice>
-        get() = _connectedDevicesState.value
-        set(value) {
-            _connectedDevicesState.value = value
         }
     var tunnelActorName: String?
         get() = _actorNameState.value
@@ -161,7 +158,7 @@ class TunnelService : VpnService() {
             _serviceState.value = value
         }
 
-    // For binding the SessionActivity view to this service
+    // For binding the session screen to this service
     private val binder = LocalBinder()
 
     inner class LocalBinder : Binder() {
@@ -169,7 +166,7 @@ class TunnelService : VpnService() {
     }
 
     // The system binds with `SERVICE_INTERFACE` to obtain `VpnService`'s own binder, which is what
-    // it transacts on to dispatch `onRevoke`. Only the SessionActivity's bind gets `LocalBinder`.
+    // it transacts on to dispatch `onRevoke`. Only the session screen's bind gets `LocalBinder`.
     override fun onBind(intent: Intent): IBinder? =
         if (intent.action == VpnService.SERVICE_INTERFACE) {
             super.onBind(intent)
@@ -295,6 +292,20 @@ class TunnelService : VpnService() {
         disconnect()
     }
 
+    // Android 14+ lets the user swipe away a foreground service's notification; put it back
+    // for as long as the tunnel is up.
+    private val notificationDismissedReceiver =
+        object : BroadcastReceiver() {
+            override fun onReceive(
+                context: Context,
+                intent: Intent,
+            ) {
+                if (tunnelState == State.UP) {
+                    startConnectedNotification()
+                }
+            }
+        }
+
     private val restrictionsFilter = IntentFilter(Intent.ACTION_APPLICATION_RESTRICTIONS_CHANGED)
 
     private val restrictionsReceiver =
@@ -350,6 +361,12 @@ class TunnelService : VpnService() {
         super.onCreate()
         activeService = this
         registerReceiver(restrictionsReceiver, restrictionsFilter)
+        ContextCompat.registerReceiver(
+            this,
+            notificationDismissedReceiver,
+            IntentFilter(TunnelNotification.ACTION_CONNECTED_NOTIFICATION_DISMISSED),
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
 
         // `Telemetry.start` honours this for the Kotlin side; connlib's telemetry is a separate
         // client, so without this a build stamped as not reporting still reports.
@@ -363,6 +380,7 @@ class TunnelService : VpnService() {
 
         activeService = null
         unregisterReceiver(restrictionsReceiver)
+        unregisterReceiver(notificationDismissedReceiver)
         serviceScope.cancel()
 
         if (!BuildConfig.NO_TELEMETRY) {
@@ -406,8 +424,13 @@ class TunnelService : VpnService() {
         sendTunnelCommand(TunnelCommand.SetDns(dnsList))
     }
 
-    fun reset() {
-        sendTunnelCommand(TunnelCommand.Reset)
+    fun reset(reason: String) {
+        sendTunnelCommand(TunnelCommand.Reset(reason))
+    }
+
+    fun setForceRelayedConnections(enabled: Boolean) {
+        _forceRelayedConnections.value = enabled
+        sendTunnelCommand(TunnelCommand.SetForceRelayedConnections(enabled))
     }
 
     private fun connect() {
@@ -416,11 +439,18 @@ class TunnelService : VpnService() {
             return
         }
 
+        val managedToken = appRestrictions.getString("token")
         val token =
-            (appRestrictions.getString("token") ?: tokenStore.get())
+            (managedToken ?: tokenStore.get())
                 ?.takeUnless(String::isBlank)
         val certificateAlias = repo.getX509CertificateAliasSync(appRestrictions)
         val config = repo.getConfigSync()
+        val apiUrl =
+            if (managedToken != null) {
+                config.apiUrl
+            } else {
+                repo.getActiveSignInSettingsSync()?.apiUrl ?: config.apiUrl
+            }
         resourceState = repo.getInternetResourceStateSync()
 
         if (token != null) {
@@ -437,7 +467,7 @@ class TunnelService : VpnService() {
                     try {
                         // Set telemetry environment and user context
                         val deviceIdValue = deviceId()
-                        Telemetry.setEnvironmentOrClose(config.apiUrl)
+                        Telemetry.start(this@TunnelService, apiUrl)
                         Telemetry.setFirezoneId(deviceIdValue)
                         // The portal names the account in `init`; until then this session has none.
                         Telemetry.setAccountSlug(null)
@@ -471,7 +501,7 @@ class TunnelService : VpnService() {
                         sessionFactory
                             .open(
                                 AndroidSessionConfig(
-                                    apiUrl = config.apiUrl,
+                                    apiUrl = apiUrl,
                                     token = token,
                                     deviceId = deviceIdValue,
                                     deviceName = getDeviceName(),
@@ -482,6 +512,9 @@ class TunnelService : VpnService() {
                                 // the device, and the portal decides whether to accept it.
                                 tlsIdentity = certificate?.tlsIdentity,
                             ).use { (session, events) ->
+                                if (_forceRelayedConnections.value) {
+                                    session.setForceRelayedConnections(true)
+                                }
                                 startNetworkMonitoring()
                                 startLogCleanup()
                                 startFeatureFlagPoll()
@@ -683,7 +716,13 @@ class TunnelService : VpnService() {
             val fd: Int,
         ) : TunnelCommand()
 
-        data object Reset : TunnelCommand()
+        data class Reset(
+            val reason: String,
+        ) : TunnelCommand()
+
+        data class SetForceRelayedConnections(
+            val enabled: Boolean,
+        ) : TunnelCommand()
     }
 
     sealed class StopReason {
@@ -772,7 +811,11 @@ class TunnelService : VpnService() {
                             }
 
                             is TunnelCommand.Reset -> {
-                                session.reset("roam")
+                                session.reset(command.reason)
+                            }
+
+                            is TunnelCommand.SetForceRelayedConnections -> {
+                                session.setForceRelayedConnections(command.enabled)
                             }
                         }
                     }
@@ -781,8 +824,6 @@ class TunnelService : VpnService() {
                             when (event) {
                                 is Event.ResourcesUpdated -> {
                                     tunnelResources = event.resources.map { it.toModel() }
-                                    tunnelConnectedDevices =
-                                        event.connectedDevices.map { it.toModel() }
                                     resourcesUpdated()
                                 }
 
@@ -821,6 +862,7 @@ class TunnelService : VpnService() {
 
                                     if (event.error.requiresSignIn()) {
                                         tokenStore.clear()
+                                        repo.clearActiveSignInSettingsSync()
                                     }
 
                                     stopReason = StopReason.Disconnected(event.error.userMessage())

@@ -1,6 +1,16 @@
 defmodule PortalWeb.GroupsTest do
   use PortalWeb.ConnCase, async: true
 
+  import Phoenix.LiveViewTest, except: [live: 2]
+
+  # The table loads in an async task, so wait for it before returning.
+  defp live(conn, path) do
+    case Phoenix.LiveViewTest.live(conn, path) do
+      {:ok, lv, _html} -> {:ok, lv, render_async(lv)}
+      other -> other
+    end
+  end
+
   alias Portal.{Group, Membership, Policy, Repo}
   alias Portal.Changes.Change
 
@@ -33,6 +43,20 @@ defmodule PortalWeb.GroupsTest do
   end
 
   describe "index (default action)" do
+    test "loads the table only after the socket connects", %{conn: conn, account: account, actor: actor} do
+      group_fixture(account: account)
+
+      conn = authorize_conn(conn, actor)
+
+      static = conn |> get(~p"/#{account}/groups") |> html_response(200) |> Floki.parse_document!()
+      assert [_] = Floki.find(static, "#groups-skeleton")
+      assert Floki.find(static, "#groups-rows tr") == []
+
+      {:ok, lv, _html} = live(conn, ~p"/#{account}/groups")
+      assert has_element?(lv, "#groups-rows tr")
+      refute has_element?(lv, "#groups-skeleton")
+    end
+
     test "renders groups page", %{conn: conn, account: account, actor: actor} do
       {:ok, _lv, html} =
         conn
@@ -369,6 +393,27 @@ defmodule PortalWeb.GroupsTest do
       html = render_click(lv, "open_grant_resource_form")
 
       refute html =~ "Already Granted Resource"
+    end
+
+    test "resource row links to the granting policy and menu links to the resource", %{
+      conn: conn,
+      account: account,
+      actor: actor
+    } do
+      group = group_fixture(account: account)
+      resource = resource_fixture(account: account, name: "Internal DB")
+      policy = policy_fixture(account: account, group: group, resource: resource)
+
+      {:ok, lv, _html} =
+        conn
+        |> authorize_conn(actor)
+        |> live(~p"/#{account}/groups/#{group}?tab=resources")
+
+      html = render_click(lv, "toggle_resource_access_actions", %{"resource_id" => resource.id})
+
+      assert html =~ ~p"/#{account}/policies/#{policy.id}"
+      assert html =~ "Go to Resource"
+      assert html =~ ~p"/#{account}/resources/#{resource.id}"
     end
 
     test "disables, enables, and removes resource access", %{
@@ -725,7 +770,7 @@ defmodule PortalWeb.GroupsTest do
 
       render_click(lv, "delete", %{"id" => group.id})
 
-      html = render(lv)
+      html = render_async(lv)
       refute html =~ group.name
     end
   end
@@ -737,7 +782,7 @@ defmodule PortalWeb.GroupsTest do
       {:ok, lv, html} =
         conn
         |> authorize_conn(actor)
-        |> live(~p"/#{account}/groups")
+        |> Phoenix.LiveViewTest.live(~p"/#{account}/groups")
 
       assert html =~ "Loading..."
 
@@ -907,6 +952,44 @@ defmodule PortalWeb.GroupsTest do
       assert html =~ resource.name
       refute html =~ other.name
       assert has_element?(lv, "input[name='groups[name]'][value='Engineering']")
+    end
+  end
+
+  describe "events queued after the panel closes" do
+    for {event, params} <- [
+          {"validate", %{"group" => %{"name" => "Late"}}},
+          {"focus_search", %{}},
+          {"add_member", %{"actor_id" => :actor_id}},
+          {"remove_member", %{"actor_id" => :actor_id}},
+          {"create", %{"group" => %{"name" => "Late"}}},
+          {"save", %{"group" => %{"name" => "Late"}}},
+          {"filter_show_members", %{"filter" => "x"}},
+          {"prev_member_page", %{}},
+          {"next_member_page", %{}},
+          {"delete", %{"id" => :group_id}},
+          {"submit_grant_resource", %{}},
+          {"disable_resource_access", %{"resource_id" => :resource_id}},
+          {"enable_resource_access", %{"resource_id" => :resource_id}},
+          {"remove_resource_access", %{"resource_id" => :resource_id}}
+        ] do
+      test "ignores #{event}", %{conn: conn, account: account, actor: actor} do
+        group = group_fixture(account: account)
+        resource = resource_fixture(account: account)
+        policy_fixture(account: account, group: group, resource: resource)
+        ids = %{actor_id: actor.id, group_id: group.id, resource_id: resource.id}
+
+        {:ok, lv, _html} = conn |> authorize_conn(actor) |> live(~p"/#{account}/groups/#{group}/edit")
+
+        render_click(lv, "close_panel")
+        assert_patch(lv, ~p"/#{account}/groups")
+
+        params = Map.new(unquote(Macro.escape(params)), fn {k, v} -> {k, Map.get(ids, v, v)} end)
+        render_click(lv, unquote(event), params)
+
+        assert render(lv) =~ group.name
+        assert Repo.get_by(Group, account_id: account.id, id: group.id).name == group.name
+        refute Repo.get_by(Group, account_id: account.id, name: "Late")
+      end
     end
   end
 end

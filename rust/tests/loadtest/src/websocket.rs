@@ -100,7 +100,7 @@ pub async fn run_with_args(args: Args, base: Option<TestConfig>, seed: u64) -> R
 }
 
 /// Run WebSocket test from resolved config.
-pub async fn run_with_config(config: TestConfig, seed: u64) -> anyhow::Result<()> {
+pub async fn run_with_config(config: TestConfig, seed: u64) -> Result<()> {
     run(config, seed).await?;
 
     Ok(())
@@ -223,14 +223,14 @@ pub struct WebsocketServerConfig {
 ///
 /// Listens for WebSocket connections and echoes back any received messages.
 /// Runs indefinitely until interrupted.
-async fn run_server(config: WebsocketServerConfig) -> anyhow::Result<()> {
+async fn run_server(config: WebsocketServerConfig) -> Result<()> {
     use axum::{
         Router,
         extract::ws::{Message as AxumMessage, WebSocket, WebSocketUpgrade},
         response::IntoResponse,
         routing::get,
     };
-    use std::net::Ipv4Addr;
+    use std::net::Ipv6Addr;
     use tokio::net::TcpListener;
 
     async fn ws_handler(ws: WebSocketUpgrade) -> impl IntoResponse {
@@ -275,7 +275,7 @@ async fn run_server(config: WebsocketServerConfig) -> anyhow::Result<()> {
     }
 
     let router = Router::new().route("/", get(ws_handler));
-    let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, config.port)).await?;
+    let listener = TcpListener::bind((Ipv6Addr::UNSPECIFIED, config.port)).await?;
     tracing::info!(port = config.port, "WebSocket echo server listening");
 
     axum::serve(listener, router).await?;

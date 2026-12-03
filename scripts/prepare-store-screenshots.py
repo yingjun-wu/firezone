@@ -33,7 +33,7 @@ MAC_CORNER_RADIUS = {
     "15": {"main": 10, "settings": 10},
     "26": {"main": 15, "settings": 26},
 }
-MAIN_WINDOW_SCREENS = {"first-time", "grant-vpn"}
+MAIN_WINDOW_SCREENS = {"about", "first-time", "grant-vpn"}
 # WindowServer draws the window's edge, and a hairline along its corner arcs,
 # against whatever is behind them, and not the same way twice. A band this wide
 # inside the edge is repainted from the window's own colours further in, and gets
@@ -224,7 +224,7 @@ def prepare_macos(directory: Path) -> None:
                 raise RuntimeError(f"{relative} does not fit on a {MAC_SIZE} canvas")
 
             screen, appearance = path.stem.rsplit("-", 1)
-            if screen == "menu":
+            if screen == "menu" or screen.startswith("menu-"):
                 # Two shapes on the canvas colour already (see ScreenshotDelivery.swift).
                 write_rgb(path, centred(image))
                 continue

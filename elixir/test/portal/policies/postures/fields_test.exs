@@ -45,6 +45,7 @@ defmodule Portal.Policies.Postures.FieldsTest do
   test "platforms/2 narrows a field to the platforms it describes" do
     assert Fields.platforms() == ~w[windows macos linux ios android]a
     assert Fields.platforms(:firezone, :hostname) == Fields.platforms()
+    assert Fields.platforms(:intune) == ~w[windows macos ios android]a
     assert Fields.platforms(:intune, :compliance_state) == ~w[windows macos ios android]a
     assert Fields.platforms(:intune, :jail_broken) == ~w[ios android]a
     assert Fields.platforms(:intune, :attestation_bit_locker_enabled) == ~w[windows]a
@@ -55,12 +56,13 @@ defmodule Portal.Policies.Postures.FieldsTest do
 
     for {provider, fields} <- Fields.registry(), {field, _type} <- fields do
       platforms = Fields.platforms(provider, field)
-      assert platforms != [] and platforms -- Fields.platforms() == [], "#{provider}.#{field}"
+      refute Enum.empty?(platforms), "#{provider}.#{field}"
+      assert platforms -- Fields.platforms() == [], "#{provider}.#{field}"
     end
   end
 
   test "providers/0 lists firezone and every mirror" do
-    assert Fields.providers() == [:firezone, :intune, :iru, :defender, :santa, :sentinelone]
+    assert Fields.providers() == [:firezone, :intune, :iru, :defender, :santa, :sentinelone, :sophos]
   end
 
   test "types/0 lists every semantic type and each has operators" do

@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use connlib_model::{
     CidrResourceView, DnsResourceView, InternetResourceView, IpStack, ResourceId, ResourceStatus,
-    ResourceView, Site,
+    Site,
 };
 use ip_network::{IpNetwork, Ipv4Network, Ipv6Network};
 use itertools::Itertools as _;
@@ -222,18 +222,6 @@ impl Resource {
             ],
         }
     }
-
-    /// Converts this resource into a [`ResourceView`] for the UI.
-    ///
-    /// Returns `None` for resource types that don't have a UI representation yet.
-    pub fn with_status(self, status: ResourceStatus) -> Option<ResourceView> {
-        match self {
-            Resource::Dns(r) => Some(ResourceView::Dns(r.with_status(status))),
-            Resource::Cidr(r) => Some(ResourceView::Cidr(r.with_status(status))),
-            Resource::Internet(r) => Some(ResourceView::Internet(r.with_status(status))),
-            Resource::DevicePool(_) => None,
-        }
-    }
 }
 
 impl CidrResource {
@@ -324,7 +312,7 @@ mod tests {
             "address": "example.com",
             "id": "03000143-e25e-45c7-aafb-144990e57dce",
             "name": "example.com",
-            "gateway_groups": [{"name": "test", "id": "bf56f32d-7b2c-4f5d-a784-788977d014a4"}],
+            "sites": [{"name": "test", "id": "bf56f32d-7b2c-4f5d-a784-788977d014a4"}],
             "type": "dns",
             "ip_stack": "ipv4_only"
         })))
@@ -343,7 +331,7 @@ mod tests {
             "address": "example.com",
             "id": "03000143-e25e-45c7-aafb-144990e57dce",
             "name": "example.com",
-            "gateway_groups": [{"name": "test", "id": "bf56f32d-7b2c-4f5d-a784-788977d014a4"}],
+            "sites": [{"name": "test", "id": "bf56f32d-7b2c-4f5d-a784-788977d014a4"}],
             "type": "dns",
             "ip_stack": "ipv6_only"
         })))
@@ -362,7 +350,7 @@ mod tests {
             "address": "example.com",
             "id": "03000143-e25e-45c7-aafb-144990e57dce",
             "name": "example.com",
-            "gateway_groups": [{"name": "test", "id": "bf56f32d-7b2c-4f5d-a784-788977d014a4"}],
+            "sites": [{"name": "test", "id": "bf56f32d-7b2c-4f5d-a784-788977d014a4"}],
             "type": "dns",
             "ip_stack": "dual"
         })))
@@ -381,7 +369,7 @@ mod tests {
             "address": "example.com",
             "id": "03000143-e25e-45c7-aafb-144990e57dce",
             "name": "example.com",
-            "gateway_groups": [{"name": "test", "id": "bf56f32d-7b2c-4f5d-a784-788977d014a4"}],
+            "sites": [{"name": "test", "id": "bf56f32d-7b2c-4f5d-a784-788977d014a4"}],
             "type": "dns"
         })))
         .unwrap();
@@ -399,7 +387,7 @@ mod tests {
             "address": "example.com",
             "id": "03000143-e25e-45c7-aafb-144990e57dce",
             "name": "example.com",
-            "gateway_groups": [{"name": "foo", "id": "bf56f32d-7b2c-4f5d-a784-788977d014a4"}],
+            "sites": [{"name": "foo", "id": "bf56f32d-7b2c-4f5d-a784-788977d014a4"}],
             "type": "dns"
         })))
         .unwrap();
@@ -407,7 +395,7 @@ mod tests {
             "address": "example.com",
             "id": "03000143-e25e-45c7-aafb-144990e57dce",
             "name": "example.com",
-            "gateway_groups": [{"name": "bar", "id": "bf56f32d-7b2c-4f5d-a784-788977d014a4"}],
+            "sites": [{"name": "bar", "id": "bf56f32d-7b2c-4f5d-a784-788977d014a4"}],
             "type": "dns"
         })))
         .unwrap();

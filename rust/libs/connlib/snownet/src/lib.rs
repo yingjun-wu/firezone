@@ -7,29 +7,24 @@ mod connection_observation;
 pub use connection_observation::{ConnectionObservation, ConnectionStage};
 
 mod agent;
-mod allocation;
-mod backoff;
-mod buffer;
 mod candidate;
-mod channel_data;
-mod index;
+mod crypto;
 mod node;
-mod utils;
 
-pub use allocation::RelaySocket;
-pub use buffer::{BufferProvider, Reservation, TransmitBuffer};
+pub use crypto::{
+    CommittedBatch, DecapsulateBatch, DecryptedBatch, EncapsulateBatch, PendingDecapsulate,
+    PendingEncapsulate,
+};
 pub use node::{
-    ConnectionUpsert, Credentials, EncapsulateInfo, Event, IceConfig, IceRole, NoTurnServers, Node,
+    ConnectionPath, ConnectionUpsert, Credentials, Event, IceConfig, IceRole, Node, RoutingLoop,
     StillConnecting, Transmit, UnknownConnection,
 };
+pub use relay_client_proto::RelaySocket;
 
-pub fn is_wireguard(payload: &[u8]) -> bool {
-    boringtun::noise::Tunn::parse_incoming_packet(payload).is_ok()
-}
-
-pub(crate) fn is_handshake(payload: &[u8]) -> bool {
-    use boringtun::noise::Packet;
-
-    boringtun::noise::Tunn::parse_incoming_packet(payload)
-        .is_ok_and(|p| matches!(p, Packet::HandshakeInit(_) | Packet::HandshakeResponse(_)))
+#[cfg(test)]
+fn test_anchor() -> clock::Anchor {
+    clock::Anchor {
+        timestamp: jiff::Timestamp::UNIX_EPOCH,
+        instant: std::time::Instant::now(),
+    }
 }

@@ -11,9 +11,39 @@ defmodule Portal.Billing.EventHandler do
   require Logger
 
   @subscription_events ["created", "resumed"]
+  # Self-serve plans. Moving between them is not a new enrollment.
+  @enrollment_plans [:team, :business]
+  @region_transfer_reason "Region transfer in progress"
 
   def handle_event(%{"object" => "event"} = event) do
     process_event_with_lock(event)
+  end
+
+  @doc """
+  Applies the subscription that a region transfer created to the account,
+  without waiting for its webhook. The account stays disabled.
+  """
+  def sync_region_transfer_subscription(account_id, subscription) do
+    with_current_account(subscription["customer"], fn
+      %Portal.Account{id: ^account_id, is_disabled: true, disabled_reason: @region_transfer_reason} ->
+        with {:ok, attrs} <- build_subscription_update_attrs(subscription),
+             {:ok, account} <- Database.update_account_by_id(account_id, attrs) do
+          Billing.evaluate_account_limits(account)
+        end
+
+      _account ->
+        {:error, :not_in_transfer}
+    end)
+  end
+
+  @doc """
+  Runs `fun` with the current account of a Stripe customer, under the same
+  lock that the events of that customer take.
+  """
+  def with_current_account(customer_id, fun) do
+    Database.with_customer_lock(customer_id, fn ->
+      fun.(Database.account_by_customer_id(customer_id))
+    end)
   end
 
   defp process_event_with_lock(event) do
@@ -44,11 +74,21 @@ defmodule Portal.Billing.EventHandler do
          :ok <- process_event_by_type(event),
          :ok <- record_processed_event(event, customer_id) do
       account = Database.account_by_customer_id(customer_id)
-      conversion = if team_enrollment?(event, previous_account, account), do: account
+      conversion = if plan_enrollment?(event, previous_account, account), do: account
       {:ok, {event, conversion}}
     else
       {:skip, reason} ->
         Logger.info("Skipping stripe event", reason: inspect(reason))
+        {:ok, event}
+
+      # Retrying cannot help, so the event is acknowledged to stop Stripe redelivering it.
+      {:error, :account_not_found} ->
+        Logger.warning("Skipping stripe event for an account that does not exist",
+          event_id: event["id"],
+          event_type: event["type"],
+          customer_id: customer_id
+        )
+
         {:ok, event}
 
       {:error, reason} ->
@@ -61,13 +101,13 @@ defmodule Portal.Billing.EventHandler do
     end
   end
 
-  defp team_enrollment?(event, previous_account, account) do
+  defp plan_enrollment?(event, previous_account, account) do
     event["type"] in ["customer.subscription.created", "customer.subscription.updated"] and
       get_in(event, ["data", "object", "status"]) == "active" and
       is_nil(get_in(event, ["data", "object", "pause_collection"])) and
       not is_nil(previous_account) and not is_nil(account) and
-      Billing.plan_type(account) == :team and
-      (Billing.plan_type(previous_account) != :team or
+      Billing.plan_type(account) in @enrollment_plans and
+      (Billing.plan_type(previous_account) not in @enrollment_plans or
          not is_nil(previous_account.metadata.stripe.trial_ends_at) or
          previous_account.metadata.stripe.subscription_status in ["trialing", "incomplete", "incomplete_expired"])
   end
@@ -88,6 +128,12 @@ defmodule Portal.Billing.EventHandler do
 
   defp check_chronological_order(nil, _event_created, _event_type, _event_id) do
     {:skip, :no_customer_id}
+  end
+
+  # Each finalized invoice is its own event rather than a newer state of the
+  # same object, and invoices can finalize in the same second.
+  defp check_chronological_order(_customer_id, _event_created, "invoice.finalized", _event_id) do
+    :ok
   end
 
   defp check_chronological_order(customer_id, event_created, event_type, event_id) do
@@ -131,7 +177,7 @@ defmodule Portal.Billing.EventHandler do
         handle_customer_created(event_data)
 
       "customer.updated" ->
-        handle_customer_updated(event_data)
+        handle_customer_updated(event_data, get_in(event, ["data", "previous_attributes"]) || %{})
 
       "customer.subscription.deleted" ->
         handle_subscription_deleted(event_data)
@@ -145,6 +191,9 @@ defmodule Portal.Billing.EventHandler do
 
       "customer.subscription." <> sub_event when sub_event in @subscription_events ->
         handle_subscription_active(event_data)
+
+      "invoice.finalized" ->
+        Billing.YCDeal.enforce_cap(event_data)
 
       _ ->
         handle_unknown_event(event_type, event_data)
@@ -183,7 +232,7 @@ defmodule Portal.Billing.EventHandler do
     create_account_from_stripe_customer(customer_data)
   end
 
-  defp handle_customer_updated(customer_data) do
+  defp handle_customer_updated(customer_data, previous_attributes) do
     %{
       "id" => customer_id,
       "name" => customer_name,
@@ -194,11 +243,14 @@ defmodule Portal.Billing.EventHandler do
     attrs = build_customer_update_attrs(customer_metadata, customer_name, customer_email)
 
     case update_account_by_stripe_customer_id(customer_id, attrs) do
-      {:ok, _account} ->
-        :ok
+      {:ok, account} ->
+        maybe_update_slug(account, customer_metadata, previous_attributes)
 
       {:error, :customer_not_provisioned} ->
         create_account_from_stripe_customer(customer_data)
+
+      {:error, :account_not_found} ->
+        {:error, :account_not_found}
 
       {:error, reason} ->
         Logger.error("Failed to sync account from Stripe",
@@ -209,6 +261,30 @@ defmodule Portal.Billing.EventHandler do
         {:error, reason}
     end
   end
+
+  # Only a slug edited in Stripe is applied, so an unrelated customer update
+  # never overwrites a slug the portal changed since. A slug that cannot be
+  # applied is logged instead of failing the event, so Stripe stops redelivering it.
+  defp maybe_update_slug(account, %{"account_slug" => slug}, %{"metadata" => previous})
+       when is_binary(slug) and is_map(previous) and is_map_key(previous, "account_slug") do
+    slug = slug |> String.trim() |> Portal.AccountSlug.canonical()
+
+    case Database.update_account_by_id(account.id, %{slug: slug}) do
+      {:ok, _account} ->
+        :ok
+
+      {:error, reason} ->
+        Logger.error("Cannot set the account slug from Stripe",
+          account_id: account.id,
+          slug: slug,
+          reason: inspect(reason)
+        )
+
+        :ok
+    end
+  end
+
+  defp maybe_update_slug(_account, _metadata, _previous_attributes), do: :ok
 
   def handle_customer_deleted(customer_data) do
     %{"id" => customer_id} = customer_data
@@ -264,6 +340,9 @@ defmodule Portal.Billing.EventHandler do
          {:ok, _account} <- Billing.evaluate_account_limits(account) do
       :ok
     else
+      {:error, :account_not_found} ->
+        {:error, :account_not_found}
+
       {:error, reason} ->
         Logger.error("Failed to build subscription update attrs",
           customer_id: customer_id,
@@ -283,7 +362,6 @@ defmodule Portal.Billing.EventHandler do
       legal_name: customer_name,
       metadata: %{stripe: %{billing_email: customer_email}}
     }
-    |> put_if_not_nil(:slug, customer_metadata["account_slug"])
   end
 
   defp build_subscription_update_attrs(subscription_data) do
@@ -296,16 +374,24 @@ defmodule Portal.Billing.EventHandler do
       "items" => %{"data" => items}
     } = subscription_data
 
-    with {:ok, product_info, quantity} <- find_plan_product(items) do
+    plan_ids = Billing.plan_product_ids()
+
+    {plan_items, add_on_items} =
+      Enum.split_with(items, &(get_in(&1, ["price", "product"]) in plan_ids))
+
+    with {:ok, product_info, quantity} <- find_plan_product(plan_items),
+         {:ok, add_ons} <- fetch_add_ons(add_on_items) do
       %{"name" => product_name, "metadata" => product_metadata} = product_info
 
-      subscription_trialing? = not is_nil(trial_end) and status in ["trialing", "paused"]
+      subscription_trialing? =
+        not is_nil(trial_end) and status in ["trialing", "paused"]
 
       stripe_metadata = %{
         "subscription_id" => subscription_id,
         "subscription_status" => status,
         "product_name" => product_name,
-        "trial_ends_at" => if(subscription_trialing?, do: DateTime.from_unix!(trial_end))
+        "trial_ends_at" => if(subscription_trialing?, do: DateTime.from_unix!(trial_end)),
+        "add_ons" => add_ons
       }
 
       attrs =
@@ -313,7 +399,8 @@ defmodule Portal.Billing.EventHandler do
           quantity,
           product_metadata,
           subscription_metadata,
-          stripe_metadata
+          stripe_metadata,
+          add_ons
         )
         |> Map.put(:is_disabled, false)
         |> Map.put(:disabled_reason, nil)
@@ -322,14 +409,7 @@ defmodule Portal.Billing.EventHandler do
     end
   end
 
-  defp find_plan_product(items) do
-    plan_ids = Billing.plan_product_ids()
-
-    {plan_items, other_items} =
-      Enum.split_with(items, &(get_in(&1, ["price", "product"]) in plan_ids))
-
-    log_non_plan_items(other_items)
-
+  defp find_plan_product(plan_items) do
     case plan_items do
       [%{"price" => %{"product" => product_id}, "quantity" => quantity}] ->
         with {:ok, info} <- Billing.fetch_product(product_id), do: {:ok, info, quantity}
@@ -344,28 +424,42 @@ defmodule Portal.Billing.EventHandler do
     end
   end
 
-  defp log_non_plan_items(items) do
-    adhoc_id = Billing.adhoc_device_product_id()
+  # Add-on products name the limit their quantity adds to in `adds_to_limit` metadata.
+  defp fetch_add_ons(items) do
+    result =
+      Enum.reduce_while(items, {:ok, []}, fn item, {:ok, add_ons} ->
+        case Billing.fetch_product(get_in(item, ["price", "product"])) do
+          {:ok, product} -> {:cont, {:ok, put_add_on(add_ons, product, item)}}
+          {:error, reason} -> {:halt, {:error, reason}}
+        end
+      end)
 
-    Enum.each(items, fn %{"price" => %{"product" => product_id}} = item ->
-      if product_id == adhoc_id do
-        Logger.info("Ignoring adhoc device product in subscription",
-          product_id: product_id,
-          item_id: item["id"]
-        )
-      else
-        Logger.warning("Ignoring unrecognized product in subscription",
-          product_id: product_id,
-          item_id: item["id"]
-        )
-      end
-    end)
+    with {:ok, add_ons} <- result, do: {:ok, Enum.reverse(add_ons)}
+  end
+
+  defp put_add_on(
+         add_ons,
+         %{"name" => name, "metadata" => %{"adds_to_limit" => limit}},
+         %{"quantity" => quantity}
+       ),
+       do: [%{"name" => name, "limit" => limit, "quantity" => quantity} | add_ons]
+
+  defp put_add_on(add_ons, product, item) do
+    Logger.warning("Ignoring unrecognized product in subscription",
+      product_id: product["id"],
+      item_id: item["id"]
+    )
+
+    add_ons
   end
 
   defp update_account(customer_id, attrs) do
     case update_account_by_stripe_customer_id(customer_id, attrs) do
       {:ok, _account} ->
         :ok
+
+      {:error, :account_not_found} ->
+        {:error, :account_not_found}
 
       {:error, reason} ->
         Logger.error("Failed to update account on Stripe subscription event",
@@ -381,6 +475,9 @@ defmodule Portal.Billing.EventHandler do
     case update_account_by_stripe_customer_id(customer_id, attrs) do
       {:ok, account} ->
         {:ok, account}
+
+      {:error, :account_not_found} ->
+        {:error, :account_not_found}
 
       {:error, reason} ->
         Logger.error("Failed to update account on Stripe subscription event",
@@ -410,6 +507,7 @@ defmodule Portal.Billing.EventHandler do
     account_slug = generate_account_slug(metadata)
 
     attrs = %{
+      id: Ecto.UUID.generate(),
       name: metadata["account_name"] || customer_name,
       legal_name: customer_name,
       slug: account_slug,
@@ -455,8 +553,8 @@ defmodule Portal.Billing.EventHandler do
 
   defp generate_account_slug(metadata) do
     cond do
-      not is_nil(metadata["account_slug"]) ->
-        metadata["account_slug"]
+      slug = metadata["account_slug"] ->
+        slug |> String.trim() |> Portal.AccountSlug.canonical()
 
       company_website = metadata["company_website"] ->
         extract_slug_from_uri(company_website)
@@ -475,14 +573,14 @@ defmodule Portal.Billing.EventHandler do
         |> String.split(".")
         |> List.delete_at(-1)
         |> Enum.join("_")
-        |> String.replace("-", "_")
+        |> Portal.AccountSlug.canonical()
 
       uri.path ->
         uri.path
         |> String.split(".")
         |> List.delete_at(-1)
         |> Enum.join("_")
-        |> String.replace("-", "_")
+        |> Portal.AccountSlug.canonical()
 
       true ->
         generate_unique_slug()
@@ -587,8 +685,7 @@ defmodule Portal.Billing.EventHandler do
 
     %Portal.Site{
       account_id: account.id,
-      managed_by: :account,
-      gateway_tokens: []
+      managed_by: :account
     }
     |> cast(attrs, [:name])
     |> validate_required([:name])
@@ -654,7 +751,8 @@ defmodule Portal.Billing.EventHandler do
          seats,
          product_metadata,
          subscription_metadata,
-         stripe_metadata
+         stripe_metadata,
+         add_ons
        ) do
     limit_fields = Accounts.Limits.__schema__(:fields) |> Enum.map(&to_string/1)
     feature_fields = Accounts.Features.__schema__(:fields) |> Enum.map(&to_string/1)
@@ -673,6 +771,7 @@ defmodule Portal.Billing.EventHandler do
       limits
       |> Map.put("users_count", users_count)
       |> put_seat_limit(Billing.plan_type(stripe_metadata["product_name"]), seats)
+      |> add_to_limits(add_ons)
 
     %{
       features: features,
@@ -681,13 +780,30 @@ defmodule Portal.Billing.EventHandler do
     }
   end
 
-  # Enterprise seats are sold as monthly active users, so the limit comes from
-  # the subscription quantity and never from the Stripe metadata.
-  defp put_seat_limit(limits, :enterprise, seats),
+  # Enterprise and Business seats are sold as monthly active users, so the limit
+  # comes from the subscription quantity and never from the Stripe metadata.
+  defp put_seat_limit(limits, plan_type, seats) when plan_type in [:enterprise, :business],
     do: Map.put(limits, "monthly_active_users_count", seats)
 
   defp put_seat_limit(limits, _plan_type, _seats),
     do: Map.delete(limits, "monthly_active_users_count")
+
+  defp add_to_limits(limits, add_ons) do
+    defaults = Map.new(Map.from_struct(%Accounts.Limits{}), fn {k, v} -> {to_string(k), v} end)
+
+    Enum.reduce(add_ons, limits, fn %{"limit" => limit, "quantity" => quantity}, limits ->
+      if Map.has_key?(defaults, limit) do
+        add_to_limit(limits, limit, Map.get(limits, limit, defaults[limit]), quantity)
+      else
+        Logger.error("Ignoring add-on for unknown limit", limit: limit)
+        limits
+      end
+    end)
+  end
+
+  # A nil limit is unlimited and stays unlimited.
+  defp add_to_limit(limits, _limit, nil, _quantity), do: limits
+  defp add_to_limit(limits, limit, base, quantity), do: Map.put(limits, limit, base + quantity)
 
   defp parse_metadata_params(metadata, limit_fields, metadata_fields) do
     metadata
@@ -719,13 +835,12 @@ defmodule Portal.Billing.EventHandler do
   defp cast_limit("unlimited"), do: nil
   defp cast_limit(binary) when is_binary(binary), do: String.to_integer(binary)
 
-  defp put_if_not_nil(map, _key, nil), do: map
-  defp put_if_not_nil(map, key, value), do: Map.put(map, key, value)
-
+  # The slug registry records the account ID at claim time, so a key retry
+  # keeps the same ID.
   defp create_account_changeset(attrs) do
     import Ecto.Changeset
 
-    %Portal.Account{}
+    %Portal.Account{id: attrs.id}
     |> cast(attrs, [:name, :legal_name, :slug, :key])
     |> put_change(:key, Portal.Account.new_key())
     |> cast_embed(:metadata)
@@ -850,9 +965,17 @@ defmodule Portal.Billing.EventHandler do
     def update_account_by_id(id, attrs) do
       from(a in Account, where: a.id == ^id)
       |> Safe.unscoped()
-      |> Safe.one!()
+      |> Safe.one()
       |> case do
         %Account{} = account ->
+          # Only RegionTransfer.enable/2 ends a region transfer. The webhooks
+          # of the new subscription in the destination and of the canceled one
+          # in the source must not.
+          attrs =
+            if account.is_disabled and account.disabled_reason == "Region transfer in progress",
+              do: Map.drop(attrs, [:is_disabled, :disabled_reason]),
+              else: attrs
+
           account
           |> cast(attrs, [:name, :legal_name, :slug, :is_disabled, :disabled_reason])
           |> cast_embed(:limits)
@@ -860,6 +983,9 @@ defmodule Portal.Billing.EventHandler do
           |> cast_embed(:metadata)
           |> Safe.unscoped()
           |> Safe.update()
+
+        nil ->
+          {:error, :account_not_found}
       end
     end
 

@@ -4,7 +4,8 @@ defmodule Portal.OAuth.ClientMetadata do
 
   MCP clients identify themselves with an HTTPS URL that serves a JSON document
   describing them, so there is no registration step and no client secret. The
-  document is fetched on demand, checked, and cached.
+  document is fetched on demand and checked. It is cached only when the caller
+  asks for it with `store: true`, which only the signed-in consent screen does.
 
   The URL comes from whoever started the authorization request, so the fetch is
   treated as hostile: `Portal.Req.SSRFProtection` is attached explicitly to
@@ -14,6 +15,7 @@ defmodule Portal.OAuth.ClientMetadata do
   """
 
   alias Portal.OAuthClient
+  alias Portal.Req.Bounded
   alias __MODULE__.Database
 
   require Logger
@@ -29,7 +31,9 @@ defmodule Portal.OAuth.ClientMetadata do
   # img tag it is not worth storing and serving back.
   @icon_types ~w[image/png image/jpeg image/gif image/webp image/x-icon image/vnd.microsoft.icon]
 
-  @receive_timeout :timer.seconds(5)
+  @timeout :timer.seconds(5)
+  # Shared by the logo and the favicon attempt.
+  @icon_timeout :timer.seconds(5)
   # Client ID Metadata Documents are deliberately small. Keeping the draft's
   # recommended 5 KiB limit also prevents a pre-authentication egress endpoint
   # from becoming a cheap memory-amplification primitive.
@@ -39,14 +43,17 @@ defmodule Portal.OAuth.ClientMetadata do
   @max_cache :timer.hours(24)
 
   @doc """
-  Returns the client for `client_id`, fetching and caching the document when
-  the cached copy is missing or stale.
+  Returns the client for `client_id`, fetching the document when the cached
+  copy is missing or stale.
+
+  A fetched document is only returned, not stored, unless `store: true` is
+  given. Then it is cached and the returned client has an id.
   """
-  def fetch(client_id) do
+  def fetch(client_id, opts \\ []) do
     with :ok <- validate_client_id(client_id) do
       case Database.fetch_fresh_client(client_id) do
         {:ok, client} -> {:ok, client}
-        :error -> fetch_and_cache(client_id)
+        :error -> fetch_and_cache(client_id, Keyword.get(opts, :store, false))
       end
     end
   end
@@ -111,11 +118,13 @@ defmodule Portal.OAuth.ClientMetadata do
     end)
   end
 
-  defp fetch_and_cache(client_id) do
+  defp fetch_and_cache(client_id, store?) do
     with {:ok, response} <- get(client_id),
          {:ok, document} <- decode(response.body),
          :ok <- validate_document(document, client_id) do
-      upsert(document, client_id, cache_until(response), fetch_icon(document), origin(client_id))
+      document
+      |> changeset(client_id, cache_until(response), fetch_icon(document), origin(client_id))
+      |> save(store?)
     else
       {:error, reason} = error ->
         Logger.info("OAuth client metadata fetch failed",
@@ -127,40 +136,24 @@ defmodule Portal.OAuth.ClientMetadata do
     end
   end
 
-  defp get(client_id) do
-    protected_get(
-      client_id,
-      [
-        headers: [{"accept", "application/json"}],
-        receive_timeout: @receive_timeout,
-        max_retries: 0,
-        redirect: false,
-        into: &collect(&1, &2, @max_body_bytes)
-      ]
+  defp get(client_id, max_bytes \\ @max_body_bytes) do
+    client_id
+    |> protected_get(
+      headers: [{"accept", "application/json"}],
+      max_body_bytes: max_bytes,
+      timeout: @timeout,
+      redirect: false
     )
     |> case do
       {:ok, %Req.Response{status: 200} = response} -> {:ok, response}
       {:ok, %Req.Response{status: status}} -> {:error, {:unexpected_status, status}}
+      {:error, %Bounded.BodyTooLargeError{}} -> {:error, :document_too_large}
       {:error, reason} -> {:error, reason}
     end
   end
 
-  # Halting mid-body keeps an oversized or endless document from being read into
-  # memory, which a plain byte check after the fact would not.
-  defp collect({:data, data}, {request, response}, max_bytes) do
-    body = (response.body || "") <> data
-
-    if byte_size(body) > max_bytes do
-      {:halt, {request, %{response | body: :too_large}}}
-    else
-      {:cont, {request, %{response | body: body}}}
-    end
-  end
-
-  defp decode(:too_large), do: {:error, :document_too_large}
-
-  # Req decodes a JSON body itself, even when the response was streamed into a
-  # collector, so the document usually arrives already parsed.
+  # Configured test adapters can return decoded maps directly. Real responses
+  # are fetched raw and parsed only after the streaming byte limit is applied.
   defp decode(document) when is_map(document), do: {:ok, document}
 
   defp decode(body) when is_binary(body) do
@@ -179,13 +172,70 @@ defmodule Portal.OAuth.ClientMetadata do
          when is_binary(name) and is_list(uris) <- document,
          true <- String.trim(name) != "",
          true <- uris != [] and Enum.all?(uris, &usable_redirect_uri?/1),
-         true <- document["token_endpoint_auth_method"] in [nil, "none"],
+         {:ok, _method} <- authentication_method(document),
          false <- Map.has_key?(document, "client_secret"),
          false <- Map.has_key?(document, "client_secret_expires_at"),
          true <- Enum.all?(~w[client_uri logo_uri], &optional_string?(document[&1])) do
       :ok
     else
       _other -> {:error, :invalid_document}
+    end
+  end
+
+  @doc "Selects a supported authentication method from a client's metadata."
+  def authentication_method(document) do
+    methods =
+      Map.get(document, "token_endpoint_auth_methods_supported", [
+        document["token_endpoint_auth_method"] || "none"
+      ])
+
+    with true <- is_list(methods) and methods != [],
+         true <- Enum.all?(methods, &(is_binary(&1) and String.trim(&1) != "")),
+         supported when supported != [] <-
+           Enum.filter(methods, &(&1 in ["none", "private_key_jwt"])) do
+      preference = document["token_endpoint_auth_method"] || "none"
+
+      method = preferred_method(preference, supported)
+
+      if method == "none" or
+           (valid_jwks_uri?(document["jwks_uri"]) and
+              document["token_endpoint_auth_signing_alg"] in [nil, "RS256"]) do
+        {:ok, method}
+      else
+        {:error, :invalid_document}
+      end
+    else
+      _ -> {:error, :invalid_document}
+    end
+  end
+
+  defp preferred_method(preference, supported) do
+    cond do
+      preference in supported -> preference
+      "private_key_jwt" in supported -> "private_key_jwt"
+      true -> "none"
+    end
+  end
+
+  defp valid_jwks_uri?(value) when is_binary(value) do
+    case URI.new(value) do
+      {:ok, %URI{scheme: "https", host: host, port: port, userinfo: nil, fragment: nil}}
+      when is_binary(host) and host != "" and port in 1..65_535 -> true
+      _ -> false
+    end
+  end
+
+  defp valid_jwks_uri?(_), do: false
+
+  @doc "Fetches a bounded JWKS using the same mandatory SSRF protection as client metadata."
+  def fetch_jwks(uri) do
+    with true <- valid_jwks_uri?(uri),
+         {:ok, response} <- get(uri, 32 * 1024),
+         {:ok, %{"keys" => keys}} <- decode(response.body),
+         true <- is_list(keys) and length(keys) in 1..16 do
+      {:ok, keys}
+    else
+      _ -> {:error, :invalid_jwks}
     end
   end
 
@@ -215,9 +265,11 @@ defmodule Portal.OAuth.ClientMetadata do
   # it just shows its initial instead. Tried in the order a client would expect
   # it to be honoured.
   defp fetch_icon(document) do
+    deadline = System.monotonic_time(:millisecond) + @icon_timeout
+
     [document["logo_uri"], favicon_uri(document["client_uri"])]
     |> Enum.reject(&is_nil/1)
-    |> Enum.find_value(&get_icon/1)
+    |> Enum.find_value(&get_icon(&1, deadline))
   end
 
   defp favicon_uri(nil), do: nil
@@ -232,21 +284,14 @@ defmodule Portal.OAuth.ClientMetadata do
     end
   end
 
-  defp get_icon(uri) do
+  defp get_icon(uri, deadline) do
     with %URI{scheme: "https"} <- URI.parse(uri),
-         {:ok, %Req.Response{status: 200, body: body} = response} when is_binary(body) <-
-           protected_get(
-             uri,
-             [
-               receive_timeout: @receive_timeout,
-               max_retries: 0,
-               redirect: true,
-               into: &collect(&1, &2, @max_icon_bytes)
-             ]
-           ),
+         timeout when timeout > 0 <- deadline - System.monotonic_time(:millisecond),
+         {:ok, %Req.Response{status: 200, body: body} = response}
+         when is_binary(body) and body != "" <-
+           protected_get(uri, max_body_bytes: @max_icon_bytes, timeout: timeout),
          type when is_binary(type) <- content_type(response),
-         true <- type in @icon_types,
-         true <- byte_size(body) in 1..@max_icon_bytes do
+         true <- type in @icon_types do
       {body, type}
     else
       _other -> nil
@@ -263,14 +308,17 @@ defmodule Portal.OAuth.ClientMetadata do
     end
   end
 
-  defp upsert(document, client_id, metadata_expires_at, icon, origin) do
+  defp changeset(document, client_id, metadata_expires_at, icon, origin) do
     {ips, region, city} = origin
+    {:ok, method} = authentication_method(document)
 
     %OAuthClient{}
     |> Ecto.Changeset.cast(
       %{
         client_id: client_id,
         client_name: document["client_name"],
+        token_endpoint_auth_method: method,
+        jwks_uri: document["jwks_uri"],
         client_uri: document["client_uri"],
         logo_uri: document["logo_uri"],
         logo_data: icon && elem(icon, 0),
@@ -281,12 +329,16 @@ defmodule Portal.OAuth.ClientMetadata do
         resolved_ip_location_city: city,
         metadata_expires_at: metadata_expires_at
       },
-      ~w[client_id client_name client_uri logo_uri logo_data logo_content_type
+      ~w[client_id client_name token_endpoint_auth_method jwks_uri client_uri logo_uri
+         logo_data logo_content_type
          redirect_uris resolved_ips resolved_ip_location_region
          resolved_ip_location_city metadata_expires_at]a
     )
-    |> Database.upsert_client()
+    |> OAuthClient.changeset()
   end
+
+  defp save(changeset, true), do: Database.upsert_client(changeset)
+  defp save(changeset, false), do: Ecto.Changeset.apply_action(changeset, :insert)
 
   # Where the document was actually served from. Recorded for the consent
   # screen: the name and logo are whatever the client wrote about itself, so
@@ -326,13 +378,10 @@ defmodule Portal.OAuth.ClientMetadata do
   defp protected_get(uri, opts) do
     config = Portal.Config.fetch_env!(:portal, __MODULE__)
 
-    request =
-      (config[:req_opts] || [])
-      |> Req.new()
-      |> Portal.Req.SSRFProtection.attach(config[:ssrf_protection_opts] || [])
-      |> Req.merge(url: uri, allow_private_ips: false)
-
-    Req.get(request, opts)
+    (config[:req_opts] || [])
+    |> Req.new()
+    |> Portal.Req.SSRFProtection.attach(config[:ssrf_protection_opts] || [])
+    |> Bounded.request([url: uri, allow_private_ips: false, max_retries: 0, raw: true] ++ opts)
   end
 
   defp cache_until(%Req.Response{} = response) do
@@ -387,7 +436,8 @@ defmodule Portal.OAuth.ClientMetadata do
       Safe.insert(Portal.Repo, changeset,
         on_conflict:
           {:replace,
-           ~w[client_name client_uri logo_uri logo_data logo_content_type redirect_uris
+           ~w[client_name token_endpoint_auth_method jwks_uri client_uri logo_uri logo_data
+              logo_content_type redirect_uris
               resolved_ips resolved_ip_location_region resolved_ip_location_city
               metadata_expires_at updated_at]a},
         conflict_target: [:client_id],

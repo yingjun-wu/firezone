@@ -134,11 +134,22 @@ defmodule PortalWeb.Components.Core do
       <code id={"#{@id}-code"} phx-no-format><%= render_slot(@inner_block) %></code>
       <button
         type="button"
-        class={~w[text-subtle cursor-pointer rounded]}
+        class={~w[inline-flex items-center justify-center text-subtle cursor-pointer rounded]}
         data-copy-to-clipboard-target={"#{@id}-code"}
         title="Copy to clipboard"
       >
-        <.icon name="ri-clipboard-line" data-icon class="h-4 w-4" />
+        <%!-- The CopyClipboard hook swaps these two for a moment after a copy --%>
+        <span id={"#{@id}-default-message"} class="inline-flex items-center">
+          <.icon name="ri-clipboard-line" data-icon class="h-4 w-4" />
+        </span>
+        <span
+          id={"#{@id}-success-message"}
+          role="status"
+          class="hidden items-center gap-1 text-success"
+        >
+          <.icon name="ri-check-line" class="h-4 w-4" />
+          <span class="text-xs font-medium">Copied</span>
+        </span>
       </button>
     </div>
     """
@@ -480,22 +491,29 @@ defmodule PortalWeb.Components.Core do
   end
 
   @doc """
-  Renders a user avatar from either its identity picture or its gravatar.
+  Renders an actor's stored profile photo, or a user icon when it has none.
   """
+  attr :account, :any, required: true
   attr :actor, :any, required: true
-  attr :size, :integer, required: true
-  attr :rest, :global, doc: "the arbitrary HTML attributes to add to the flash container"
+  attr :class, :string, default: "w-6 h-6"
 
   def avatar(assigns) do
     ~H"""
-    <img src={build_gravatar_url(@actor, @size)} {@rest} />
+    <img
+      :if={@actor.avatar_identity_id}
+      src={
+        ~p"/#{@account}/avatars/#{@actor.avatar_identity_id}?#{[v: Portal.Avatars.version(@actor.avatar_etag)]}"
+      }
+      alt=""
+      class={["rounded-full object-cover bg-neutral-100", @class]}
+    />
+    <span
+      :if={is_nil(@actor.avatar_identity_id)}
+      class={["inline-flex items-center justify-center rounded-full bg-neutral-100", @class]}
+    >
+      <.icon name="ri-user-line" class="w-4 h-4 text-neutral-600" />
+    </span>
     """
-  end
-
-  defp build_gravatar_url(actor, size) do
-    email = actor.email
-    hash = Base.encode16(:crypto.hash(:md5, email), case: :lower)
-    "https://www.gravatar.com/avatar/#{hash}?s=#{size}&d=retro"
   end
 
   @doc """
@@ -1158,6 +1176,7 @@ defmodule PortalWeb.Components.Core do
     cond do
       String.contains?(issuer, "okta.com") -> "okta"
       String.contains?(issuer, "google.com") -> "google"
+      issuer == Portal.GitHub.AuthProvider.issuer() -> "github"
       String.contains?(issuer, "microsoftonline.com") -> "entra"
       true -> "oidc"
     end
@@ -1176,6 +1195,7 @@ defmodule PortalWeb.Components.Core do
 
   attr :size, :string, default: "md", values: ~w[xs sm md lg xl]
   attr :variant, :string, default: "plain", values: ~w[plain circle square]
+  attr :icon_class, :string, default: nil, doc: "extra classes for the icon, e.g. responsive sizes"
   attr :rest, :global
 
   def provider_icon(assigns) do
@@ -1191,7 +1211,7 @@ defmodule PortalWeb.Components.Core do
     assigns =
       assigns
       |> assign(:icon_spec, icon_spec)
-      |> assign(:icon_class, icon_class)
+      |> assign(:icon_class, [icon_class, assigns.icon_class])
       |> assign(:wrapper_class, provider_icon_variant(assigns.variant, assigns.size))
 
     ~H"""
@@ -1239,6 +1259,13 @@ defmodule PortalWeb.Components.Core do
       type: :image,
       src: ~p"/images/logo-google.svg",
       alt: "Google"
+    }
+  end
+
+  defp provider_icon_spec("github") do
+    %{
+      type: :icon,
+      name: "ri-github-fill"
     }
   end
 

@@ -114,6 +114,18 @@ defmodule PortalWeb.Settings.DevicePostureTest do
     end
   end
 
+  test "loads the providers only after the socket connects", %{conn: conn, account: account, actor: actor} do
+    conn = authorize_conn(conn, actor)
+
+    static = conn |> get(~p"/#{account}/settings/device_posture") |> html_response(200)
+    assert static =~ ~s(id="providers-skeleton")
+    refute static =~ "No posture providers yet"
+
+    {:ok, _lv, html} = live(conn, ~p"/#{account}/settings/device_posture")
+    assert html =~ "No posture providers yet"
+    refute html =~ ~s(id="providers-skeleton")
+  end
+
   test "renders the empty provider settings page", %{conn: conn, account: account, actor: actor} do
     {:ok, _lv, html} =
       conn
@@ -134,7 +146,6 @@ defmodule PortalWeb.Settings.DevicePostureTest do
 
     for provider <- [
           "CrowdStrike Falcon",
-          "Sophos XDR",
           "Jamf Pro",
           "Workspace ONE",
           "Mosyle",
@@ -146,7 +157,7 @@ defmodule PortalWeb.Settings.DevicePostureTest do
     refute html =~ "Coming soon"
 
     assert has_element?(lv, ~s(img[src="/images/logo-crowdstrike.svg"]))
-    assert has_element?(lv, ~s(img[src="/images/logo-sophos.svg"]))
+    refute has_element?(lv, "#register-interest-sophos")
     assert has_element?(lv, ~s(img[src="/images/logo-jamf.svg"]))
     assert has_element?(lv, ~s(img[src="/images/logo-workspace-one-uem.png"]))
     assert has_element?(lv, ~s(img[src="/images/logo-mosyle.svg"]))
@@ -761,6 +772,398 @@ defmodule PortalWeb.Settings.DevicePostureTest do
     assert Portal.Repo.aggregate(Portal.PostureProvider, :count) == 2
   end
 
+  describe "editing a provider's host" do
+    test "resets the Santa API key when the API URL changes", %{
+      conn: conn,
+      account: account,
+      actor: actor
+    } do
+      provider = santa_posture_provider_fixture(account: account)
+      parent = self()
+
+      Req.Test.stub(Portal.Santa.APIClient, fn conn ->
+        send(parent, {:santa_request, conn.host, Plug.Conn.get_req_header(conn, "authorization")})
+        Plug.Conn.send_resp(conn, 401, "")
+      end)
+
+      {:ok, lv, html} =
+        conn
+        |> authorize_conn(actor)
+        |> live(~p"/#{account}/settings/device_posture/santa/#{provider.id}/edit")
+
+      Req.Test.allow(Portal.Santa.APIClient, self(), lv.pid)
+      refute html =~ provider.api_key
+
+      # As a browser sends it: the untouched key box carries an _unused_ marker.
+      html =
+        render_change(lv, "validate", %{
+          "_target" => ["provider", "api_url"],
+          "provider" => %{
+            "api_url" => "https://attacker.example.com",
+            "api_key" => "",
+            "_unused_api_key" => ""
+          }
+        })
+
+      refute html =~ "Leave blank to keep the current value"
+      assert html =~ "Required for the new workshop URL."
+
+      lv |> element("#provider-verification-button") |> render_click()
+
+      assert_receive {:santa_request, "attacker.example.com", authorization}
+      refute provider.api_key in authorization
+
+      lv |> form("#device-posture-form") |> render_submit()
+
+      assert has_element?(
+               lv,
+               ~s([data-validation-error-for="provider[api_key]"]),
+               "Required for the new workshop URL."
+             )
+
+      updated = reload(provider)
+      assert updated.api_url == provider.api_url
+      assert updated.api_key == provider.api_key
+    end
+
+    test "verifies and saves a new Santa API URL with the key entered again", %{
+      conn: conn,
+      account: account,
+      actor: actor
+    } do
+      provider = santa_posture_provider_fixture(account: account)
+      parent = self()
+
+      Req.Test.stub(Portal.Santa.APIClient, fn conn ->
+        send(parent, {:santa_request, conn.host})
+        Req.Test.json(conn, %{"hosts" => [], "more" => false})
+      end)
+
+      {:ok, lv, _html} =
+        conn
+        |> authorize_conn(actor)
+        |> live(~p"/#{account}/settings/device_posture/santa/#{provider.id}/edit")
+
+      Req.Test.allow(Portal.Santa.APIClient, self(), lv.pid)
+
+      attrs = %{api_url: "https://moved.workshop.cloud", api_key: provider.api_key}
+      lv |> form("#device-posture-form", provider: attrs) |> render_change()
+      lv |> element("#provider-verification-button") |> render_click()
+
+      assert_receive {:santa_request, "moved.workshop.cloud"}
+      assert has_element?(lv, "#provider-verification-status", "Verified")
+      refute render(lv) =~ "Required for the new API URL"
+
+      # Submit what the page now holds, as the browser would.
+      lv |> form("#device-posture-form") |> render_submit()
+
+      updated = reload(provider)
+      assert updated.api_url == "https://moved.workshop.cloud"
+      assert updated.api_key == provider.api_key
+    end
+
+    test "does not render the stored Santa key after verifying", %{
+      conn: conn,
+      account: account,
+      actor: actor
+    } do
+      provider = santa_posture_provider_fixture(account: account)
+      Req.Test.stub(Portal.Santa.APIClient, &Req.Test.json(&1, %{"hosts" => [], "more" => false}))
+
+      {:ok, lv, _html} =
+        conn
+        |> authorize_conn(actor)
+        |> live(~p"/#{account}/settings/device_posture/santa/#{provider.id}/edit")
+
+      Req.Test.allow(Portal.Santa.APIClient, self(), lv.pid)
+
+      # Away and back: verification is cleared but the key is not reset.
+      for url <- ["https://other.workshop.cloud", provider.api_url] do
+        render_change(lv, "validate", %{
+          "_target" => ["provider", "api_url"],
+          "provider" => %{"api_url" => url, "api_key" => "", "_unused_api_key" => ""}
+        })
+      end
+
+      lv |> element("#provider-verification-button") |> render_click()
+
+      assert has_element?(lv, "#provider-verification-status", "Verified")
+      refute render(lv) =~ provider.api_key
+    end
+
+    test "does not render the stored SentinelOne token after verifying", %{
+      conn: conn,
+      account: account,
+      actor: actor
+    } do
+      provider = sentinelone_posture_provider_fixture(account: account)
+
+      Req.Test.stub(Portal.SentinelOne.APIClient, fn conn ->
+        Req.Test.json(conn, %{"data" => [], "pagination" => %{"nextCursor" => nil}})
+      end)
+
+      {:ok, lv, _html} =
+        conn
+        |> authorize_conn(actor)
+        |> live(~p"/#{account}/settings/device_posture/sentinelone/#{provider.id}/edit")
+
+      Req.Test.allow(Portal.SentinelOne.APIClient, self(), lv.pid)
+
+      for url <- ["https://other.sentinelone.net", provider.management_url] do
+        render_change(lv, "validate", %{
+          "_target" => ["provider", "management_url"],
+          "provider" => %{
+            "management_url" => url,
+            "api_token" => "",
+            "_unused_api_token" => ""
+          }
+        })
+      end
+
+      lv |> element("#provider-verification-button") |> render_click()
+
+      assert has_element?(lv, "#provider-verification-status", "Verified")
+      refute render(lv) =~ provider.api_token
+    end
+
+    test "resets the SentinelOne API token when the management URL changes", %{
+      conn: conn,
+      account: account,
+      actor: actor
+    } do
+      provider = sentinelone_posture_provider_fixture(account: account)
+      parent = self()
+
+      Req.Test.stub(Portal.SentinelOne.APIClient, fn conn ->
+        send(
+          parent,
+          {:sentinelone_request, conn.host, Plug.Conn.get_req_header(conn, "authorization")}
+        )
+
+        Plug.Conn.send_resp(conn, 401, "")
+      end)
+
+      {:ok, lv, _html} =
+        conn
+        |> authorize_conn(actor)
+        |> live(~p"/#{account}/settings/device_posture/sentinelone/#{provider.id}/edit")
+
+      Req.Test.allow(Portal.SentinelOne.APIClient, self(), lv.pid)
+
+      lv
+      |> form("#device-posture-form",
+        provider: %{management_url: "https://attacker.example.com", api_token: ""}
+      )
+      |> render_change()
+
+      lv |> element("#provider-verification-button") |> render_click()
+
+      assert_receive {:sentinelone_request, "attacker.example.com", authorization}
+      refute Enum.any?(authorization, &String.contains?(&1, provider.api_token))
+
+      lv |> form("#device-posture-form") |> render_submit()
+
+      assert has_element?(
+               lv,
+               ~s([data-validation-error-for="provider[api_token]"]),
+               "Required for the new management URL."
+             )
+
+      updated = reload(provider)
+      assert updated.management_url == provider.management_url
+      assert updated.api_token == provider.api_token
+    end
+  end
+
+  describe "deleting a provider" do
+    defp policy_with_postures(account, wire) do
+      {:ok, postures} = Portal.Policies.Postures.cast(wire)
+
+      Portal.PolicyFixtures.policy_fixture(account: account)
+      |> Ecto.Changeset.change(postures: postures)
+      |> Portal.Repo.update!()
+    end
+
+    defp request_delete(conn, actor, account, provider) do
+      {:ok, lv, _html} =
+        conn |> authorize_conn(actor) |> live(~p"/#{account}/settings/device_posture")
+
+      lv
+      |> element("button[phx-click=toggle_provider_actions][phx-value-id='#{provider.id}']")
+      |> render_click()
+
+      lv
+      |> element("button[phx-click=request_confirm][phx-value-id='#{provider.id}']")
+      |> render_click()
+
+      lv
+    end
+
+    test "deletes a provider from the row actions after confirming", %{
+      conn: conn,
+      account: account,
+      actor: actor
+    } do
+      provider = intune_posture_provider_fixture(account: account)
+
+      {:ok, lv, _html} =
+        conn |> authorize_conn(actor) |> live(~p"/#{account}/settings/device_posture")
+
+      refute has_element?(lv, "button[phx-click=delete]")
+
+      lv
+      |> element("button[phx-click=toggle_provider_actions][phx-value-id='#{provider.id}']")
+      |> render_click()
+
+      lv
+      |> element("button[phx-click=request_confirm][phx-value-id='#{provider.id}']")
+      |> render_click()
+
+      assert render(lv) =~ "Delete this provider and all devices synced from it?"
+
+      html =
+        lv
+        |> element("button[phx-click=delete][phx-value-id='#{provider.id}']")
+        |> render_click()
+
+      assert html =~ "Posture provider deleted."
+      refute Portal.Repo.get_by(Portal.PostureProvider, id: provider.id)
+    end
+
+    test "warns how many policies use the type when deleting its last enabled provider", %{
+      conn: conn,
+      account: account,
+      actor: actor
+    } do
+      provider = intune_posture_provider_fixture(account: account)
+      intune_posture_provider_fixture(account: account, is_disabled: true)
+
+      policy_with_postures(account, %{
+        "not" => %{"field" => "intune.jail_broken", "op" => "is", "value" => true}
+      })
+
+      policy_with_postures(account, %{
+        "or" => [
+          %{"field" => "intune.compliance_state", "op" => "is", "value" => "compliant"},
+          %{"field" => "iru.agent_installed", "op" => "is", "value" => true}
+        ]
+      })
+
+      policy_with_postures(account, %{"field" => "iru.agent_installed", "op" => "is", "value" => true})
+      Portal.PolicyFixtures.policy_fixture(account: account)
+
+      lv = request_delete(conn, actor, account, provider)
+
+      assert has_element?(
+               lv,
+               "#provider-#{provider.id}-policy-warning",
+               "2 policies use Microsoft Intune posture rules and will need to be updated."
+             )
+    end
+
+    test "does not warn while another enabled provider of the type remains", %{
+      conn: conn,
+      account: account,
+      actor: actor
+    } do
+      provider = intune_posture_provider_fixture(account: account)
+      intune_posture_provider_fixture(account: account)
+
+      policy_with_postures(account, %{
+        "field" => "intune.compliance_state",
+        "op" => "is",
+        "value" => "compliant"
+      })
+
+      lv = request_delete(conn, actor, account, provider)
+
+      assert render(lv) =~ "Delete this provider and all devices synced from it?"
+      refute has_element?(lv, "#provider-#{provider.id}-policy-warning")
+    end
+
+    test "does not warn when no policy uses the type", %{
+      conn: conn,
+      account: account,
+      actor: actor
+    } do
+      provider = intune_posture_provider_fixture(account: account)
+      policy_with_postures(account, %{"field" => "iru.agent_installed", "op" => "is", "value" => true})
+
+      lv = request_delete(conn, actor, account, provider)
+
+      refute has_element?(lv, "#provider-#{provider.id}-policy-warning")
+    end
+
+    test "cancelling the confirmation keeps the provider", %{
+      conn: conn,
+      account: account,
+      actor: actor
+    } do
+      provider = intune_posture_provider_fixture(account: account)
+
+      {:ok, lv, _html} =
+        conn |> authorize_conn(actor) |> live(~p"/#{account}/settings/device_posture")
+
+      lv
+      |> element("button[phx-click=toggle_provider_actions][phx-value-id='#{provider.id}']")
+      |> render_click()
+
+      lv
+      |> element("button[phx-click=request_confirm][phx-value-id='#{provider.id}']")
+      |> render_click()
+
+      lv |> element("button[phx-click=cancel_confirm]") |> render_click()
+
+      refute has_element?(lv, "button[phx-click=delete]")
+      assert Portal.Repo.get_by(Portal.PostureProvider, id: provider.id)
+    end
+
+    test "refuses to delete another account's provider", %{
+      conn: conn,
+      account: account,
+      actor: actor
+    } do
+      other_account = device_posture_account_fixture()
+      other_provider = intune_posture_provider_fixture(account: other_account)
+
+      {:ok, lv, _html} =
+        conn |> authorize_conn(actor) |> live(~p"/#{account}/settings/device_posture")
+
+      assert render_click(lv, "delete", %{"id" => other_provider.id}) =~
+               "Could not delete the provider."
+
+      assert Portal.Repo.get_by(Portal.PostureProvider, id: other_provider.id)
+    end
+
+    test "refuses to delete when the feature is switched off mid-session", %{
+      conn: conn,
+      account: account,
+      actor: actor
+    } do
+      provider = intune_posture_provider_fixture(account: account)
+
+      {:ok, lv, _html} =
+        conn |> authorize_conn(actor) |> live(~p"/#{account}/settings/device_posture")
+
+      disable_device_posture(account)
+
+      render_click(lv, "delete", %{"id" => provider.id})
+
+      assert Portal.Repo.get_by(Portal.PostureProvider, id: provider.id)
+    end
+
+    test "the edit panel has no delete button", %{conn: conn, account: account, actor: actor} do
+      provider = intune_posture_provider_fixture(account: account)
+
+      {:ok, lv, _html} =
+        conn
+        |> authorize_conn(actor)
+        |> live(~p"/#{account}/settings/device_posture/intune/#{provider.id}/edit")
+
+      refute has_element?(lv, "#device-posture-panel button[phx-click=delete]")
+    end
+  end
+
   describe "selecting a provider type" do
     test "lists every provider type", %{conn: conn, account: account, actor: actor} do
       {:ok, lv, _html} =
@@ -791,6 +1194,9 @@ defmodule PortalWeb.Settings.DevicePostureTest do
                lv,
                ~s|a[href="/#{account.slug}/settings/device_posture/sentinelone/new"]|
              )
+
+      assert has_element?(lv, ~s|a[href="/#{account.slug}/settings/device_posture/sophos/new"]|)
+      assert has_element?(lv, ~s(img[src="/images/logo-sophos.svg"]))
     end
 
     test "raises on an unknown provider type", %{conn: conn, account: account, actor: actor} do
@@ -872,6 +1278,110 @@ defmodule PortalWeb.Settings.DevicePostureTest do
       assert render(lv) =~ "SentinelOne rejected the API token"
       refute has_element?(lv, "#provider-verification-status", "Verified")
       assert Portal.Repo.aggregate(Portal.SentinelOne.PostureProvider, :count) == 0
+    end
+  end
+
+  describe "Sophos providers" do
+    setup %{conn: conn, account: account, actor: actor} do
+      {:ok, lv, _html} =
+        conn
+        |> authorize_conn(actor)
+        |> live(~p"/#{account}/settings/device_posture/sophos/new")
+
+      %{lv: lv}
+    end
+
+    test "verifies the tenant and creates the provider", %{lv: lv, account: account} do
+      Req.Test.stub(Portal.Sophos.APIClient, fn
+        %{request_path: "/api/v2/oauth2/token"} = conn ->
+          Req.Test.json(conn, %{"access_token" => "jwt"})
+
+        %{request_path: "/whoami/v1"} = conn ->
+          Req.Test.json(conn, %{
+            "id" => "57ca9a6b-885f-4e36-95ec-290548c26059",
+            "idType" => "tenant",
+            "apiHosts" => %{"dataRegion" => "https://api-eu01.central.sophos.com"}
+          })
+
+        %{request_path: "/endpoint/v1/endpoints"} = conn ->
+          Req.Test.json(conn, %{"items" => [], "pages" => %{"size" => 1}})
+      end)
+
+      Req.Test.allow(Portal.Sophos.APIClient, self(), lv.pid)
+
+      html = render(lv)
+      assert html =~ "GET /endpoint/v1/endpoints"
+      assert html =~ "logo-sophos.svg"
+
+      attrs = %{name: "Production Sophos", client_id: "client-1", client_secret: "secret-1"}
+
+      lv |> form("#device-posture-form", provider: attrs) |> render_change()
+      lv |> element("#provider-verification-button") |> render_click()
+      assert has_element?(lv, "#provider-verification-status", "Verified")
+      assert has_element?(lv, "#provider-tenant-id", "57ca9a6b-885f-4e36-95ec-290548c26059")
+
+      lv |> form("#device-posture-form", provider: attrs) |> render_submit()
+      assert_patch(lv, ~p"/#{account}/settings/device_posture")
+
+      provider = Portal.Repo.get_by!(Portal.Sophos.PostureProvider, account_id: account.id)
+
+      assert provider_name(provider) == "Production Sophos"
+      assert provider.client_id == "client-1"
+      assert provider.client_secret == "secret-1"
+      assert provider.tenant_id == "57ca9a6b-885f-4e36-95ec-290548c26059"
+      assert provider.data_region_url == "https://api-eu01.central.sophos.com"
+      assert provider.is_verified
+
+      assert_enqueued(
+        worker: Portal.Sophos.Sync,
+        args: %{"account_id" => account.id, "posture_provider_id" => provider.id}
+      )
+    end
+
+    test "refuses partner credentials and saves nothing", %{lv: lv} do
+      Req.Test.stub(Portal.Sophos.APIClient, fn
+        %{request_path: "/api/v2/oauth2/token"} = conn ->
+          Req.Test.json(conn, %{"access_token" => "jwt"})
+
+        %{request_path: "/whoami/v1"} = conn ->
+          Req.Test.json(conn, %{
+            "id" => "57ca9a6b-885f-4e36-95ec-290548c26059",
+            "idType" => "partner",
+            "apiHosts" => %{"global" => "https://api.central.sophos.com"}
+          })
+      end)
+
+      Req.Test.allow(Portal.Sophos.APIClient, self(), lv.pid)
+
+      lv
+      |> form("#device-posture-form",
+        provider: %{name: "Partner", client_id: "client-1", client_secret: "secret-1"}
+      )
+      |> render_change()
+
+      lv |> element("#provider-verification-button") |> render_click()
+
+      assert render(lv) =~ "These are partner or organization credentials"
+      refute has_element?(lv, "#provider-verification-status", "Verified")
+      assert Portal.Repo.aggregate(Portal.Sophos.PostureProvider, :count) == 0
+    end
+
+    test "reports rejected credentials", %{lv: lv} do
+      Req.Test.stub(Portal.Sophos.APIClient, fn conn ->
+        conn |> Plug.Conn.put_status(401) |> Req.Test.json(%{"error" => "invalidClient"})
+      end)
+
+      Req.Test.allow(Portal.Sophos.APIClient, self(), lv.pid)
+
+      lv
+      |> form("#device-posture-form",
+        provider: %{name: "Sophos", client_id: "client-1", client_secret: "wrong"}
+      )
+      |> render_change()
+
+      lv |> element("#provider-verification-button") |> render_click()
+
+      assert render(lv) =~ "Sophos rejected the client ID or secret"
     end
   end
 
@@ -1338,7 +1848,7 @@ defmodule PortalWeb.Settings.DevicePostureTest do
     sentinelone_device_fixture(provider: sentinelone_provider, is_active: true)
     sentinelone_device_fixture(provider: sentinelone_provider, is_active: false)
 
-    {:ok, lv, html} =
+    {:ok, _lv, html} =
       conn |> authorize_conn(actor) |> live(~p"/#{account}/settings/device_posture")
 
     assert html =~ "Contoso Intune"
@@ -1406,6 +1916,29 @@ defmodule PortalWeb.Settings.DevicePostureTest do
 
       assert provider = Portal.Repo.get_by(Portal.Intune.PostureProvider, account_id: account.id)
       assert provider.tenant_id == verified
+    end
+  end
+
+  describe "events queued after the panel closes" do
+    for {event, params} <- [
+          {"validate", %{"provider" => %{"name" => "Late"}}},
+          {"start_verification", %{}},
+          {"reset_verification", %{}},
+          {"submit", %{"provider" => %{"name" => "Late"}}}
+        ] do
+      test "ignores #{event}", %{conn: conn, account: account, actor: actor} do
+        {:ok, lv, _html} =
+          conn
+          |> authorize_conn(actor)
+          |> live(~p"/#{account}/settings/device_posture/intune/new")
+
+        render_click(lv, "close_panel")
+        assert_patch(lv, ~p"/#{account}/settings/device_posture")
+
+        render_click(lv, unquote(event), unquote(Macro.escape(params)))
+
+        assert render(lv) =~ "Device Posture"
+      end
     end
   end
 end

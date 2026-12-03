@@ -3,7 +3,8 @@ defmodule PortalWeb.Settings.DNS do
   alias __MODULE__.Database
 
   def mount(_params, _session, socket) do
-    account = Database.get_account_by_id!(socket.assigns.account.id, socket.assigns.subject)
+    # FetchAccount already loaded the account, so there is no need to query it again.
+    account = socket.assigns.account
     account = %{account | config: Portal.Accounts.Config.ensure_defaults(account.config)}
 
     socket =
@@ -43,7 +44,7 @@ defmodule PortalWeb.Settings.DNS do
         <div class="flex items-center justify-between px-6 py-3 border-b border-border shrink-0">
           <h2 class="text-xs font-semibold text-heading">DNS Configuration</h2>
           <div class="flex items-center gap-2">
-            <Navigation.docs_action path="/deploy/dns" />
+            <Navigation.docs_action show_label path="/deploy/dns" />
             <Navigation.link
               patch={~p"/#{@account}/settings/dns/edit"}
               class="flex items-center gap-1 px-2.5 py-1 rounded text-xs border border-border-strong text-body hover:text-heading hover:border-border-emphasis bg-surface transition-colors"
@@ -456,15 +457,7 @@ defmodule PortalWeb.Settings.DNS do
   end
 
   defmodule Database do
-    import Ecto.Query
     alias Portal.Safe
-    alias Portal.Account
-
-    def get_account_by_id!(id, subject) do
-      from(a in Account, where: a.id == ^id)
-      |> Safe.scoped(subject)
-      |> Safe.one!()
-    end
 
     def update(changeset, subject) do
       changeset

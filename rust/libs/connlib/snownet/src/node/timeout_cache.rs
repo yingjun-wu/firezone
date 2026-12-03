@@ -1,22 +1,20 @@
-use std::{ops::ControlFlow, time::Instant};
+use jiff::Timestamp;
+use std::ops::ControlFlow;
 
 #[derive(Debug, Default)]
 pub struct TimeoutCache {
-    inner: Option<(Instant, &'static str)>,
+    inner: Option<Timestamp>,
 }
 
 impl TimeoutCache {
-    pub fn update(
-        &mut self,
-        value: impl Into<Option<(Instant, &'static str)>>,
-    ) -> Option<(Instant, &'static str)> {
+    pub fn update(&mut self, value: impl Into<Option<Timestamp>>) -> Option<Timestamp> {
         self.inner = value.into();
 
         self.inner
     }
 
-    pub fn check(&mut self, now: Instant) -> ControlFlow<()> {
-        let Some((timeout, _)) = self.inner else {
+    pub fn check(&mut self, now: Timestamp) -> ControlFlow<()> {
+        let Some(timeout) = self.inner else {
             return ControlFlow::Break(());
         };
 
@@ -36,29 +34,29 @@ mod tests {
 
     use super::*;
 
+    const T0: Timestamp = Timestamp::UNIX_EPOCH;
+
     #[test]
     fn check_returns_break_if_deadline_not_reached() {
         let mut cache = TimeoutCache::default();
-        let now = Instant::now();
 
-        cache.update((now + Duration::from_secs(1), "test"));
+        cache.update(T0 + Duration::from_secs(1));
 
-        assert_eq!(cache.check(now), ControlFlow::Break(()));
+        assert_eq!(cache.check(T0), ControlFlow::Break(()));
     }
 
     #[test]
     fn check_returns_continue_if_deadline_reached() {
         let mut cache = TimeoutCache::default();
-        let now = Instant::now();
 
-        cache.update((now + Duration::from_secs(1), "test"));
+        cache.update(T0 + Duration::from_secs(1));
 
         assert_eq!(
-            cache.check(now + Duration::from_secs(1)),
+            cache.check(T0 + Duration::from_secs(1)),
             ControlFlow::Continue(())
         );
         assert_eq!(
-            cache.check(now + Duration::from_secs(1)),
+            cache.check(T0 + Duration::from_secs(1)),
             ControlFlow::Break(()),
             "subsequent check should return `Break`"
         );
@@ -67,8 +65,7 @@ mod tests {
     #[test]
     fn empty_cache_returns_break() {
         let mut cache = TimeoutCache::default();
-        let now = Instant::now();
 
-        assert_eq!(cache.check(now), ControlFlow::Break(()));
+        assert_eq!(cache.check(T0), ControlFlow::Break(()));
     }
 }

@@ -16,10 +16,11 @@ struct WebAuthSession {
 
   static func signIn(store: Store, configuration: Configuration? = nil) async throws {
     let configuration = configuration ?? Configuration.shared
+    let signInSettings = configuration.signInSettings
 
-    guard let authURL = URL(string: configuration.authURL),
+    guard let authURL = URL(string: signInSettings.authURL),
       let authClient = try? AuthClient(
-        authURL: authURL.appendingPathComponent(configuration.accountSlug)),
+        authURL: authURL.appendingPathComponent(signInSettings.accountSlug)),
       let url = try? authClient.build()
     else {
       // Should never get here because we perform URL validation on input, but handle this just in case
@@ -30,15 +31,17 @@ struct WebAuthSession {
     let anchor = PresentationAnchor()
 
     // Call @concurrent function to avoid MainActor inference on callback closure
-    let token = try await performAuthentication(
+    let callbackURL = try await performAuthentication(
       url: url,
       callbackScheme: scheme,
-      authClient: authClient,
+      httpsCallbackHost: authClient.httpsCallbackHost,
       anchor: anchor
     )
 
-    if let token {
-      try await store.signIn(token: token)
+    if let callbackURL {
+      let signIn = try authClient.completeSignIn(
+        from: callbackURL, configuration: configuration, signInSettings: signInSettings)
+      try await store.signIn(token: signIn.token, signInSettings: signIn.signInSettings)
     }
   }
 
@@ -46,13 +49,13 @@ struct WebAuthSession {
   @concurrent private static func performAuthentication(
     url: URL,
     callbackScheme: String,
-    authClient: AuthClient,
+    httpsCallbackHost: String?,
     anchor: PresentationAnchor
-  ) async throws -> String? {
+  ) async throws -> URL? {
     // Anchor passed as parameter, keeping strong reference
 
     return try await withCheckedThrowingContinuation { continuation in
-      let session = ASWebAuthenticationSession(url: url, callbackURLScheme: callbackScheme) {
+      let completionHandler: ASWebAuthenticationSession.CompletionHandler = {
         returnedURL, error in
         do {
           if let error = error as? ASWebAuthenticationSessionError,
@@ -65,12 +68,26 @@ struct WebAuthSession {
             throw error
           }
 
-          let token = try authClient.token(from: returnedURL)
-
-          continuation.resume(returning: token)
+          guard let returnedURL else { throw AuthClientError.invalidCallbackURL }
+          continuation.resume(returning: returnedURL)
         } catch {
           continuation.resume(throwing: error)
         }
+      }
+
+      let session: ASWebAuthenticationSession
+      if let httpsCallbackHost, #available(iOS 17.4, macOS 14.4, *) {
+        session = ASWebAuthenticationSession(
+          url: url,
+          callback: .https(host: httpsCallbackHost, path: AuthClient.httpsCallbackPath),
+          completionHandler: completionHandler
+        )
+      } else {
+        session = ASWebAuthenticationSession(
+          url: url,
+          callbackURLScheme: callbackScheme,
+          completionHandler: completionHandler
+        )
       }
 
       // Apple weirdness, doesn't seem to be actually used in macOS

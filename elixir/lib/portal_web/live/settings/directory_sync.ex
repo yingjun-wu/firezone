@@ -9,6 +9,7 @@ defmodule PortalWeb.Settings.DirectorySync do
     PubSub
   }
 
+  alias PortalWeb.Settings.Components, as: SettingsComponents
   alias __MODULE__.Database
 
   import Ecto.Changeset
@@ -53,7 +54,10 @@ defmodule PortalWeb.Settings.DirectorySync do
       :ok = PubSub.Changes.subscribe(socket.assigns.subject.account.id, :directories)
     end
 
-    {:ok, init(socket, new: true)}
+    {:ok,
+     socket
+     |> init_if_connected()
+     |> PortalWeb.Live.Helpers.drop_stale_events(&stale_event?/2)}
   end
 
   defp refresh_hook_directory(%{assigns: %{live_action: :hook, directory: directory}} = socket) do
@@ -65,6 +69,20 @@ defmodule PortalWeb.Settings.DirectorySync do
 
   defp refresh_hook_directory(socket), do: socket
 
+  # The static render shows a skeleton instead, so the directories are only
+  # queried once, by the connected mount.
+  defp init_if_connected(socket) do
+    if connected?(socket),
+      do: init(socket, new: true),
+      else:
+        assign(socket,
+          directories: nil,
+          verification_error: nil,
+          open_directory_actions_id: nil,
+          pending_confirm: nil
+        )
+  end
+
   defp init(socket, opts \\ []) do
     new = Keyword.get(opts, :new, false)
     directories = Database.list_all_directories(socket.assigns.subject)
@@ -74,8 +92,14 @@ defmodule PortalWeb.Settings.DirectorySync do
       |> assign_new(:directories, fn -> directories end)
       |> assign_new(:verification_error, fn -> nil end)
       |> assign_new(:open_directory_actions_id, fn -> nil end)
+      |> assign_new(:pending_confirm, fn -> nil end)
     else
-      assign(socket, directories: directories, verification_error: nil, open_directory_actions_id: nil)
+      assign(socket,
+        directories: directories,
+        verification_error: nil,
+        open_directory_actions_id: nil,
+        pending_confirm: nil
+      )
     end
   end
 
@@ -96,7 +120,8 @@ defmodule PortalWeb.Settings.DirectorySync do
        verifying: false,
        form: to_form(changeset),
        public_jwk: nil,
-       open_directory_actions_id: nil
+       open_directory_actions_id: nil,
+       pending_confirm: nil
      )}
   end
 
@@ -135,7 +160,8 @@ defmodule PortalWeb.Settings.DirectorySync do
        public_jwk: public_jwk,
        is_legacy: is_legacy,
        okta_setup_tab: "ui",
-       open_directory_actions_id: nil
+       open_directory_actions_id: nil,
+       pending_confirm: nil
      )}
   end
 
@@ -149,7 +175,8 @@ defmodule PortalWeb.Settings.DirectorySync do
        directory: directory,
        type: "okta",
        okta_setup_tab: "ui",
-       open_directory_actions_id: nil
+       open_directory_actions_id: nil,
+       pending_confirm: nil
      )}
   end
 
@@ -272,8 +299,12 @@ defmodule PortalWeb.Settings.DirectorySync do
 
   def handle_event("delete_directory", %{"id" => id}, socket) do
     directory = socket.assigns.directories |> Enum.find(fn d -> d.id == id end)
+    socket = assign(socket, pending_confirm: nil)
 
-    case Database.delete_directory(directory, socket.assigns.subject) do
+    case directory && Database.delete_directory(directory, socket.assigns.subject) do
+      nil ->
+        {:noreply, socket}
+
       {:ok, _directory} ->
         unsubscribe_webhooks(directory)
 
@@ -290,35 +321,11 @@ defmodule PortalWeb.Settings.DirectorySync do
   end
 
   def handle_event("toggle_directory", %{"id" => id}, socket) do
-    directory = socket.assigns.directories |> Enum.find(fn d -> d.id == id end)
-    new_disabled_state = not directory.is_disabled
-    account = socket.assigns.account
+    socket = assign(socket, pending_confirm: nil)
 
-    # Check if trying to enable a directory without the IDP_SYNC feature
-    if new_disabled_state == false && not account.features.idp_sync do
-      {:noreply,
-       put_flash(
-         socket,
-         :error,
-         "Directory sync is available on the Enterprise plan. Please upgrade your plan."
-       )}
-    else
-      changeset = toggle_directory_changeset(directory, new_disabled_state)
-      action = if(new_disabled_state, do: "disabled", else: "enabled")
-
-      case Database.update_directory(changeset, socket.assigns.subject) do
-        {:ok, _directory} ->
-          update_webhooks(directory, new_disabled_state)
-
-          {:noreply,
-           socket
-           |> init()
-           |> put_flash(:success, "Directory #{action} successfully.")}
-
-        {:error, reason} ->
-          Logger.info("Failed to toggle directory: #{inspect(reason)}")
-          {:noreply, put_flash(socket, :error, "Failed to update directory.")}
-      end
+    case Enum.find(socket.assigns.directories, &(&1.id == id)) do
+      nil -> {:noreply, socket}
+      directory -> toggle_directory(directory, socket)
     end
   end
 
@@ -371,6 +378,31 @@ defmodule PortalWeb.Settings.DirectorySync do
 
   def handle_event("close_directory_actions", _params, socket) do
     {:noreply, assign(socket, open_directory_actions_id: nil)}
+  end
+
+  def handle_event("request_confirm", %{"id" => id, "action" => "delete"}, socket) do
+    case Enum.find(socket.assigns.directories, &(&1.id == id)) do
+      nil ->
+        {:noreply, assign(socket, open_directory_actions_id: nil)}
+
+      directory ->
+        stats = Database.count_deletion_stats(directory, socket.assigns.subject)
+
+        {:noreply,
+         assign(socket,
+           pending_confirm: %{id: id, action: "delete", stats: stats},
+           open_directory_actions_id: nil
+         )}
+    end
+  end
+
+  def handle_event("request_confirm", %{"id" => id, "action" => "toggle"}, socket) do
+    {:noreply,
+     assign(socket, pending_confirm: %{id: id, action: "toggle"}, open_directory_actions_id: nil)}
+  end
+
+  def handle_event("cancel_confirm", _params, socket) do
+    {:noreply, assign(socket, pending_confirm: nil)}
   end
 
   defp toggle_directory_changeset(directory, true) do
@@ -616,12 +648,12 @@ defmodule PortalWeb.Settings.DirectorySync do
           <div class="flex items-center justify-between px-6 py-3 border-b border-border shrink-0">
             <div class="flex items-center gap-2">
               <h2 class="text-xs font-semibold text-heading">Directories</h2>
-              <span class="text-xs text-subtle tabular-nums">
+              <span :if={@directories} class="text-xs text-subtle tabular-nums">
                 {length(@directories)}
               </span>
             </div>
             <div class="flex items-center gap-2">
-              <Navigation.docs_action path="/directory-sync" />
+              <Navigation.docs_action show_label path="/directory-sync" />
               <Navigation.link
                 patch={~p"/#{@account}/settings/directory_sync/new"}
                 class="flex items-center gap-1 px-2.5 py-1 rounded text-xs border border-border-strong text-body hover:text-heading hover:border-border-emphasis bg-surface transition-colors"
@@ -632,66 +664,69 @@ defmodule PortalWeb.Settings.DirectorySync do
           </div>
 
           <div class="flex-1 overflow-auto">
-            <%= if Enum.empty?(@directories) do %>
-              <div class="flex items-center justify-center h-full">
-                <div class="flex flex-col items-center gap-3 py-16">
-                  <div class="w-9 h-9 rounded-lg border border-border bg-raised flex items-center justify-center">
-                    <Core.icon name="ri-loop-left-line" class="w-5 h-5 text-subtle" />
+            <%= cond do %>
+              <% is_nil(@directories) -> %>
+                <SettingsComponents.skeleton id="directories-skeleton" />
+              <% Enum.empty?(@directories) -> %>
+                <div class="flex items-center justify-center h-full">
+                  <div class="flex flex-col items-center gap-3 py-16">
+                    <div class="w-9 h-9 rounded-lg border border-border bg-raised flex items-center justify-center">
+                      <Core.icon name="ri-loop-left-line" class="w-5 h-5 text-subtle" />
+                    </div>
+                    <div class="text-center">
+                      <p class="text-sm font-medium text-heading">No directories yet</p>
+                      <p class="text-xs text-subtle mt-0.5">
+                        Connect a directory to sync actors and groups automatically.
+                      </p>
+                    </div>
+                    <Navigation.link
+                      patch={~p"/#{@account}/settings/directory_sync/new"}
+                      class="flex items-center gap-1 px-2.5 py-1 rounded text-xs border border-border-strong text-body hover:text-heading hover:border-border-emphasis bg-surface transition-colors"
+                    >
+                      <Core.icon name="ri-add-line" class="w-3 h-3" /> Add a directory
+                    </Navigation.link>
                   </div>
-                  <div class="text-center">
-                    <p class="text-sm font-medium text-heading">No directories yet</p>
-                    <p class="text-xs text-subtle mt-0.5">
-                      Connect a directory to sync actors and groups automatically.
-                    </p>
-                  </div>
-                  <Navigation.link
-                    patch={~p"/#{@account}/settings/directory_sync/new"}
-                    class="flex items-center gap-1 px-2.5 py-1 rounded text-xs border border-border-strong text-body hover:text-heading hover:border-border-emphasis bg-surface transition-colors"
-                  >
-                    <Core.icon name="ri-add-line" class="w-3 h-3" /> Add a directory
-                  </Navigation.link>
                 </div>
-              </div>
-            <% else %>
-              <table class="w-full text-sm border-collapse">
-                <thead class="sticky top-0 z-10 bg-raised">
-                  <tr class="border-b border-border-strong">
-                    <th class="px-6 py-2.5 text-left text-[10px] font-semibold tracking-widest uppercase text-subtle w-64">
-                      Directory
-                    </th>
-                    <th class="px-6 py-2.5 text-left text-[10px] font-semibold tracking-widest uppercase text-subtle w-28">
-                      Status
-                    </th>
-                    <th class="px-6 py-2.5 text-left text-[10px] font-semibold tracking-widest uppercase text-subtle w-48">
-                      Tenant
-                    </th>
-                    <th class="px-6 py-2.5 text-left text-[10px] font-semibold tracking-widest uppercase text-subtle w-28">
-                      Identities
-                    </th>
-                    <th class="px-6 py-2.5 text-left text-[10px] font-semibold tracking-widest uppercase text-subtle w-28">
-                      Groups
-                    </th>
-                    <th class="px-6 py-2.5 text-left text-[10px] font-semibold tracking-widest uppercase text-subtle w-40">
-                      Last Full Sync
-                    </th>
-                    <th class="px-6 py-2.5 text-left text-[10px] font-semibold tracking-widest uppercase text-subtle w-40">
-                      Last Update
-                    </th>
-                    <th class="px-6 py-2.5 w-14"></th>
-                  </tr>
-                </thead>
-                <tbody>
-                  <.directory_row
-                    :for={directory <- @directories}
-                    type={directory_type(directory)}
-                    account={@account}
-                    directory={directory}
-                    subject={@subject}
-                    most_recent_job={directory.most_recent_job}
-                    open_directory_actions_id={@open_directory_actions_id}
-                  />
-                </tbody>
-              </table>
+              <% true -> %>
+                <table class="w-full text-sm border-collapse">
+                  <thead class="sticky top-0 z-10 bg-raised">
+                    <tr class="border-b border-border-strong">
+                      <th class="px-6 py-2.5 text-left text-[10px] font-semibold tracking-widest uppercase text-subtle w-72">
+                        Directory
+                      </th>
+                      <th class="px-6 py-2.5 text-left text-[10px] font-semibold tracking-widest uppercase text-subtle w-28">
+                        Status
+                      </th>
+                      <th class="px-6 py-2.5 text-left text-[10px] font-semibold tracking-widest uppercase text-subtle w-48">
+                        Tenant
+                      </th>
+                      <th class="px-6 py-2.5 text-left text-[10px] font-semibold tracking-widest uppercase text-subtle w-24">
+                        Identities
+                      </th>
+                      <th class="px-6 py-2.5 text-left text-[10px] font-semibold tracking-widest uppercase text-subtle w-24">
+                        Groups
+                      </th>
+                      <th class="px-6 py-2.5 text-left text-[10px] font-semibold tracking-widest uppercase text-subtle w-32">
+                        Last Full Sync
+                      </th>
+                      <th class="px-6 py-2.5 text-left text-[10px] font-semibold tracking-widest uppercase text-subtle w-32">
+                        Last Update
+                      </th>
+                      <th class="px-6 py-2.5 w-14"></th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <.directory_row
+                      :for={directory <- @directories}
+                      type={directory_type(directory)}
+                      account={@account}
+                      directory={directory}
+                      most_recent_job={directory.most_recent_job}
+                      open_directory_actions_id={@open_directory_actions_id}
+                      pending_confirm={@pending_confirm}
+                    />
+                  </tbody>
+                </table>
             <% end %>
           </div>
         </div>
@@ -929,7 +964,7 @@ defmodule PortalWeb.Settings.DirectorySync do
               <h2 class="text-xs font-semibold text-heading">Directories</h2>
             </div>
             <div class="flex items-center gap-2">
-              <Navigation.docs_action path="/directory-sync" />
+              <Navigation.docs_action show_label path="/directory-sync" />
             </div>
           </div>
 
@@ -1304,24 +1339,43 @@ defmodule PortalWeb.Settings.DirectorySync do
   attr :type, :string, required: true
   attr :account, :any, required: true
   attr :directory, :any, required: true
-  attr :subject, :any, required: true
   attr :most_recent_job, :map, default: nil
   attr :open_directory_actions_id, :string, default: nil
+  attr :pending_confirm, :map, default: nil
 
   defp directory_row(assigns) do
     is_legacy = assigns.type == "google" && assigns.directory.legacy_service_account_key != nil
     toggle_disabled = assigns.directory.is_disabled and not assigns.account.features.idp_sync
-    assigns = assign(assigns, is_legacy: is_legacy, toggle_disabled: toggle_disabled)
+    pending_confirm = directory_pending_confirm(assigns.directory, assigns.pending_confirm)
+
+    assigns =
+      assign(assigns,
+        is_legacy: is_legacy,
+        toggle_disabled: toggle_disabled,
+        is_pending_toggle: match?(%{action: "toggle"}, pending_confirm),
+        is_pending_delete: match?(%{action: "delete"}, pending_confirm),
+        deletion_summary: deletion_summary(pending_confirm[:stats])
+      )
 
     ~H"""
-    <tr class="border-b border-border hover:bg-raised">
+    <tr class={[
+      "border-b transition-colors",
+      @is_pending_toggle && "border-warning/30 bg-warning-light",
+      @is_pending_delete && "border-danger/30 bg-danger-light",
+      !@is_pending_toggle && !@is_pending_delete && "border-border hover:bg-raised"
+    ]}>
       <td class="px-6 py-3">
         <div class="flex items-center gap-3">
           <Core.provider_icon provider={@type} size="lg" />
           <div class="min-w-0">
             <div class="flex items-center gap-2">
               <span
-                class="text-sm font-medium text-heading truncate"
+                class={[
+                  "text-sm font-medium truncate",
+                  @is_pending_toggle && "text-warning",
+                  @is_pending_delete && "text-danger",
+                  !@is_pending_toggle && !@is_pending_delete && "text-heading"
+                ]}
                 title={@directory.name}
               >
                 {@directory.name}
@@ -1332,6 +1386,58 @@ defmodule PortalWeb.Settings.DirectorySync do
           </div>
         </div>
       </td>
+      <%= cond do %>
+        <% @is_pending_toggle -> %>
+          <td colspan="7" class="px-6 py-3">
+            <div class="flex items-center gap-4">
+              <span class="text-xs text-warning">
+                {if @directory.is_disabled,
+                  do: "Enable this directory?",
+                  else: "Disable this directory? It will no longer sync while disabled."}
+              </span>
+              <div class="flex items-center gap-2 ml-auto shrink-0">
+                <Form.button phx-click="cancel_confirm" size="xs">
+                  Cancel
+                </Form.button>
+                <Form.button
+                  phx-click="toggle_directory"
+                  phx-value-id={@directory.id}
+                  size="xs"
+                  style="warning"
+                >
+                  {if @directory.is_disabled, do: "Enable", else: "Disable"}
+                </Form.button>
+              </div>
+            </div>
+          </td>
+        <% @is_pending_delete -> %>
+          <td colspan="7" class="px-6 py-3">
+            <div class="flex items-center gap-4">
+              <div class="text-xs text-danger space-y-1">
+                <p>Delete this directory? This cannot be undone.</p>
+                <p
+                  :if={@deletion_summary}
+                  id={"directory-#{@directory.id}-deletion-stats"}
+                >
+                  This will permanently delete {@deletion_summary}.
+                </p>
+              </div>
+              <div class="flex items-center gap-2 ml-auto shrink-0">
+                <Form.button phx-click="cancel_confirm" size="xs">
+                  Cancel
+                </Form.button>
+                <Form.button
+                  phx-click="delete_directory"
+                  phx-value-id={@directory.id}
+                  size="xs"
+                  style="danger"
+                >
+                  Delete
+                </Form.button>
+              </div>
+            </div>
+          </td>
+        <% true -> %>
       <td class="px-6 py-3 w-28">
         <.directory_status_badge directory={@directory} />
       </td>
@@ -1426,61 +1532,44 @@ defmodule PortalWeb.Settings.DirectorySync do
               <Core.icon name="ri-flashlight-line" class="w-3.5 h-3.5 shrink-0" />
               Re-verify to enable
             </Navigation.link>
-            <Form.button_with_confirmation
+            <button
               :if={not (@directory.is_disabled and @directory.disabled_reason == "Sync error")}
-              id={"toggle-directory-#{@directory.id}"}
-              on_confirm="toggle_directory"
-              on_confirm_id={@directory.id}
-              class="flex justify-start items-center gap-2.5 w-full px-3 py-2 text-xs text-left hover:bg-raised transition-colors text-body border-0 bg-transparent"
+              type="button"
+              phx-click="request_confirm"
+              phx-value-id={@directory.id}
+              phx-value-action="toggle"
+              class="flex items-center gap-2.5 w-full px-3 py-2 text-xs text-left hover:bg-raised transition-colors text-body"
             >
               <Core.icon
                 name={
                   if @directory.is_disabled,
-                    do: "ri-checkbox-circle-line",
-                    else: "ri-close-circle-line"
+                    do: "ri-play-circle-line",
+                    else: "ri-pause-circle-line"
                 }
                 class="w-3.5 h-3.5 shrink-0"
               />
               {if @directory.is_disabled, do: "Enable", else: "Disable"}
-              <:dialog_title>
-                {if @directory.is_disabled, do: "Enable", else: "Disable"} Directory
-              </:dialog_title>
-              <:dialog_content>
-                <p>
-                  Are you sure you want to {if @directory.is_disabled,
-                    do: "enable",
-                    else: "disable"} <strong>{@directory.name}</strong>?
-                </p>
-                <%= if not @directory.is_disabled do %>
-                  <p class="mt-2">This directory will no longer sync while disabled.</p>
-                <% end %>
-              </:dialog_content>
-              <:dialog_confirm_button>
-                {if @directory.is_disabled, do: "Enable", else: "Disable"}
-              </:dialog_confirm_button>
-              <:dialog_cancel_button>Cancel</:dialog_cancel_button>
-            </Form.button_with_confirmation>
+            </button>
             <div class="my-1 border-t border-border"></div>
-            <Form.button_with_confirmation
-              id={"delete-directory-#{@directory.id}"}
-              on_confirm="delete_directory"
-              on_confirm_id={@directory.id}
-              class="flex justify-start items-center gap-2.5 w-full px-3 py-2 text-xs text-left hover:bg-raised transition-colors text-error border-0 bg-transparent"
+            <button
+              type="button"
+              phx-click="request_confirm"
+              phx-value-id={@directory.id}
+              phx-value-action="delete"
+              class="flex items-center gap-2.5 w-full px-3 py-2 text-xs text-left hover:bg-raised transition-colors text-error"
             >
               <Core.icon name="ri-delete-bin-line" class="w-3.5 h-3.5 shrink-0" /> Delete
-              <:dialog_title>Delete Directory</:dialog_title>
-              <:dialog_content>
-                <.deletion_stats directory={@directory} subject={@subject} />
-              </:dialog_content>
-              <:dialog_confirm_button>Delete</:dialog_confirm_button>
-              <:dialog_cancel_button>Cancel</:dialog_cancel_button>
-            </Form.button_with_confirmation>
+            </button>
           </Core.actions_dropdown>
         </div>
       </td>
+      <% end %>
     </tr>
     """
   end
+
+  defp directory_pending_confirm(%{id: id}, %{id: id} = pending_confirm), do: pending_confirm
+  defp directory_pending_confirm(_directory, _pending_confirm), do: nil
 
   attr :directory, :any, required: true
 
@@ -1525,46 +1614,22 @@ defmodule PortalWeb.Settings.DirectorySync do
     end
   end
 
-  attr :directory, :any, required: true
-  attr :subject, :any, required: true
+  defp deletion_summary(nil), do: nil
 
-  defp deletion_stats(assigns) do
-    stats = Database.count_deletion_stats(assigns.directory, assigns.subject)
-    total = stats.actors + stats.identities + stats.groups + stats.policies
-    assigns = assign(assigns, stats: stats, total: total)
-
-    ~H"""
-    <div>
-      <p class="text-body">
-        Are you sure you want to delete <strong>{@directory.name}</strong>?
-      </p>
-      <%= if @total > 0 do %>
-        <p class="mt-3 text-body">
-          This will permanently delete:
-        </p>
-        <ul class="list-disc list-inside mt-2 text-body space-y-1">
-          <li :if={@stats.actors > 0}>
-            <strong>{@stats.actors}</strong> {ngettext("actor", "actors", @stats.actors)}
-          </li>
-          <li :if={@stats.identities > 0}>
-            <strong>{@stats.identities}</strong> {ngettext(
-              "identity",
-              "identities",
-              @stats.identities
-            )}
-          </li>
-          <li :if={@stats.groups > 0}>
-            <strong>{@stats.groups}</strong> {ngettext("group", "groups", @stats.groups)}
-          </li>
-          <li :if={@stats.policies > 0}>
-            <strong>{@stats.policies}</strong> {ngettext("policy", "policies", @stats.policies)}
-          </li>
-        </ul>
-      <% else %>
-        <p class="mt-2 text-body">This action cannot be undone.</p>
-      <% end %>
-    </div>
-    """
+  defp deletion_summary(stats) do
+    [
+      {stats.actors, ngettext("actor", "actors", stats.actors)},
+      {stats.identities, ngettext("identity", "identities", stats.identities)},
+      {stats.groups, ngettext("group", "groups", stats.groups)},
+      {stats.policies, ngettext("policy", "policies", stats.policies)}
+    ]
+    |> Enum.filter(fn {count, _noun} -> count > 0 end)
+    |> Enum.map(fn {count, noun} -> "#{count} #{noun}" end)
+    |> case do
+      [] -> nil
+      [only] -> only
+      parts -> Enum.join(Enum.drop(parts, -1), ", ") <> " and " <> List.last(parts)
+    end
   end
 
   attr :form, :any, required: true
@@ -2371,7 +2436,10 @@ defmodule PortalWeb.Settings.DirectorySync do
              PortalWeb.OIDC.sign_verification_state(
                lv_pid_string,
                PortalWeb.OIDC.verification_state_type("google_directory_sync"),
-               %{verification_ref: verification_ref}
+               %{
+                 verification_ref: verification_ref,
+                 session: PortalWeb.OIDC.verification_session(socket.assigns.subject)
+               }
              ),
            {:ok, uri} <-
              PortalWeb.OIDC.build_verification_uri(
@@ -2424,7 +2492,10 @@ defmodule PortalWeb.Settings.DirectorySync do
            PortalWeb.OIDC.sign_verification_state(
              lv_pid_string,
              PortalWeb.OIDC.verification_state_type("entra_directory_sync"),
-             %{verification_ref: verification_ref}
+             %{
+               verification_ref: verification_ref,
+               session: PortalWeb.OIDC.verification_session(socket.assigns.subject)
+             }
            ),
          {:ok, uri} <-
            PortalWeb.OIDC.build_verification_uri(
@@ -2705,6 +2776,41 @@ defmodule PortalWeb.Settings.DirectorySync do
   defp sync_module(%Entra.Directory{}), do: Entra.Sync
   defp sync_module(%Google.Directory{}), do: Google.Sync
   defp sync_module(%Okta.Directory{}), do: Okta.Sync
+
+  defp toggle_directory(directory, socket) do
+    new_disabled_state = not directory.is_disabled
+    account = socket.assigns.account
+
+    # Check if trying to enable a directory without the IDP_SYNC feature
+    if new_disabled_state == false && not account.features.idp_sync do
+      {:noreply,
+       put_flash(
+         socket,
+         :error,
+         "Directory sync is available on the Enterprise plan. Please upgrade your plan."
+       )}
+    else
+      changeset = toggle_directory_changeset(directory, new_disabled_state)
+      action = if(new_disabled_state, do: "disabled", else: "enabled")
+
+      case Database.update_directory(changeset, socket.assigns.subject) do
+        {:ok, _directory} ->
+          update_webhooks(directory, new_disabled_state)
+
+          {:noreply,
+           socket
+           |> init()
+           |> put_flash(:success, "Directory #{action} successfully.")}
+
+        {:error, reason} ->
+          Logger.info("Failed to toggle directory: #{inspect(reason)}")
+          {:noreply, put_flash(socket, :error, "Failed to update directory.")}
+      end
+    end
+  end
+
+  defp stale_event?("submit_directory", %{live_action: action}) when action not in [:new, :edit], do: true
+  defp stale_event?(_event, _assigns), do: false
 
   defmodule Database do
     alias Portal.{Entra, Google, Okta, Safe}

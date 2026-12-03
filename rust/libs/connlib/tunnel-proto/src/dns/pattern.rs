@@ -1,5 +1,5 @@
 use super::*;
-use std::{convert::Infallible, fmt, str::FromStr};
+use std::{fmt, str::FromStr};
 
 #[derive(Eq, Clone)]
 pub struct Pattern {
@@ -93,7 +93,7 @@ impl Pattern {
         let domain = domain.0.as_str();
 
         if let Some(rem) = self.inner.as_str().strip_prefix("*/")
-            && domain == rem
+            && domain.eq_ignore_ascii_case(rem)
         {
             return true;
         }
@@ -121,7 +121,7 @@ impl Candidate {
 }
 
 impl FromStr for Candidate {
-    type Err = Infallible;
+    type Err = !;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Ok(Self(s.replace('.', "/")))

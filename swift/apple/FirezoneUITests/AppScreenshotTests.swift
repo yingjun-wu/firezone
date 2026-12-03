@@ -21,14 +21,16 @@
     /// opened leaves the one before it on screen, holding perfectly still, and
     /// the gallery takes that as a picture of the tab it asked for.
     private static let settingsTabs = [
-      (label: "General", name: "general", showing: "Account Slug"),
-      (label: "Advanced", name: "advanced", showing: "Auth Base URL"),
-      (label: "Diagnostic Logs", name: "logs", showing: "Clear Log Directory"),
+      (label: "Settings", name: "general", showing: "Account Slug"),
+      (label: "Diagnostics", name: "logs", showing: "Clear Log Directory"),
     ]
 
     /// A field every parsed certificate carries, so the Device Trust tab can be
     /// told from the one that was showing before it.
     private static let certificateAnchor = "Signing Algorithm"
+
+    private static let signInChangeNote =
+      "Changes to account slug and control plane only take effect on the next sign-in."
 
     /// The scenarios describing the states of the certificate tab.
     private static let certificateScenarios = [
@@ -69,12 +71,80 @@
 
         let window = try onlyWindow(of: app)
 
-        // General is already selected, and is clicked anyway so that every tab
+        // Settings is already selected, and is clicked anyway so that every tab
         // arrives the same way.
         for tab in Self.settingsTabs {
           try selectTab(tab.label, showing: tab.showing, in: window)
           capture(window, as: "settings-\(tab.name)", in: appearance)
         }
+      }
+    }
+
+    func testManagedSettings() throws {
+      for appearance in Appearance.allCases {
+        let app = launchApp(
+          scenario: "managed-settings", appearance: appearance, window: "settings")
+        defer { app.terminate() }
+
+        let window = try onlyWindow(of: app)
+        for tab in Self.settingsTabs {
+          try selectTab(tab.label, showing: tab.showing, in: window)
+          XCTAssertTrue(
+            window.staticTexts["Some settings are managed by your organization."].firstMatch
+              .waitForExistence(timeout: 10))
+          capture(window, as: "settings-\(tab.name)-managed", in: appearance)
+        }
+      }
+    }
+
+    /// The Settings tab of an app configured for a self-hosted control plane.
+    func testSettingsWithCustomControlPlane() throws {
+      for appearance in Appearance.allCases {
+        let app = launchApp(
+          scenario: "custom-control-plane", appearance: appearance, window: "settings")
+        defer { app.terminate() }
+
+        let window = try onlyWindow(of: app)
+        try selectTab("Settings", showing: "API URL", in: window)
+        capture(window, as: "settings-general-custom", in: appearance)
+      }
+    }
+
+    /// The Settings tab while the running session signed in with other settings.
+    func testSettingsPendingSignIn() throws {
+      for appearance in Appearance.allCases {
+        let app = launchApp(
+          scenario: "pending-sign-in", appearance: appearance, window: "settings")
+        defer { app.terminate() }
+
+        let window = try onlyWindow(of: app)
+        try selectTab("Settings", showing: Self.signInChangeNote, in: window)
+        capture(window, as: "settings-general-pending-sign-in", in: appearance)
+      }
+    }
+
+    /// The Developer tab, which only an unlocked app shows, photographed in light only.
+    func testDeveloperSettings() throws {
+      let app = launchApp(
+        scenario: "connected", appearance: .light, window: "settings",
+        unlockingDeveloperSettings: true)
+      defer { app.terminate() }
+
+      let window = try onlyWindow(of: app)
+      try selectTab("Developer", showing: "Reset connlib", in: window)
+      capture(window, as: "settings-developer", in: .light)
+    }
+
+    /// The About panel the menu's "About Firezone" opens, which names the commit the
+    /// app was built from.
+    func testAboutPanel() throws {
+      for appearance in Appearance.allCases {
+        let app = launchApp(scenario: "welcome", appearance: appearance, window: "about")
+        defer { app.terminate() }
+
+        let panel = try aboutPanel(of: app)
+        try waitForIcon(in: panel)
+        capture(panel, as: "about", in: appearance)
       }
     }
 
@@ -109,10 +179,25 @@
     }
 
     /// The menu bar menu with a resource hovered, so its submenu is open beside it.
+    func testMenuWithResource() throws {
+      try captureMenu(hovering: "Engineering wiki", showing: "Copy address", as: "menu")
+    }
+
+    /// The menu bar menu with a device pool hovered, so its connected devices are
+    /// listed beside it.
+    func testMenuWithDevicePool() throws {
+      try captureMenu(
+        hovering: "Lab hardware", showing: "bench-controller-01", as: "menu-device-pool")
+    }
+
+    /// Photographs the menu with the row titled `title` hovered, together with the
+    /// submenu it opens, which is told apart from the others by carrying `anchor`.
     ///
     /// macOS 26 only: before it, the menu redraws its whole background a few steps
     /// differently on every run once the submenu is open, so there is no picture to keep.
-    func testMenuWithResource() throws {
+    private func captureMenu(
+      hovering title: String, showing anchor: String, as name: String
+    ) throws {
       try XCTSkipIf(
         ProcessInfo.processInfo.operatingSystemVersion.majorVersion < 26,
         "the menu does not render repeatably before macOS 26"
@@ -124,7 +209,7 @@
 
         let menu = try openMenu(of: app)
         // The row and the submenu it opens share the title.
-        let row = menu.menuItems["Engineering wiki"].firstMatch
+        let row = menu.menuItems[title].firstMatch
         let menuFrame = menu.frame
         let rowFrame = row.frame
 
@@ -140,15 +225,15 @@
         corner.withOffset(CGVector(dx: -20, dy: rowY)).hover()
         corner.withOffset(CGVector(dx: rowFrame.midX - menuFrame.minX, dy: rowY)).hover()
 
-        let submenu = try openedSubmenu(of: row)
+        let submenu = try openedSubmenu(of: row, showing: anchor)
 
-        capture([menuFrame, submenu.frame], as: "menu", in: appearance)
+        capture([menuFrame, submenu.frame], as: name, in: appearance)
 
         // Only the pointer resting on the row holds the submenu open, and the
         // capture waits seconds for the screen to hold still. A submenu that
         // closed in that time leaves the plain menu behind, which holds still
         // perfectly and photographs as a screen this test never asked for.
-        guard submenuIsOpen(of: row) else {
+        guard submenuIsOpen(of: row, showing: anchor) else {
           print("The submenu closed while it was photographed; the row presents:")
           print(row.debugDescription)
 
@@ -158,7 +243,8 @@
     }
 
     private func launchApp(
-      scenario: String, appearance: Appearance, window: String
+      scenario: String, appearance: Appearance, window: String,
+      unlockingDeveloperSettings: Bool = false
     ) -> XCUIApplication {
       let app = XCUIApplication()
       app.launchArguments = [
@@ -166,7 +252,17 @@
         "--mock-appearance", appearance.rawValue,
         "--mock-window", window,
       ]
+      if unlockingDeveloperSettings {
+        // The argument domain holds the unlock for this launch only, where a written
+        // default would put the tab on every screen photographed after it.
+        app.launchArguments += ["-isDeveloperSettingsUnlocked", "YES"]
+      }
       app.launch()
+
+      // The app opens Settings itself, which a menu bar app cannot always rely on.
+      if window == "settings", !app.windows.firstMatch.waitForExistence(timeout: 10) {
+        app.typeKey(",", modifierFlags: .command)
+      }
 
       return app
     }
@@ -208,12 +304,12 @@
       return menu
     }
 
-    /// Whether the submenu the hovered `row` opens is on screen.
+    /// Whether the submenu the hovered `row` opens, which carries `anchor`, is on screen.
     ///
     /// Hittable rather than present: every resource carries a submenu and they are
     /// all in the tree before any of them is shown.
-    private func submenuIsOpen(of row: XCUIElement) -> Bool {
-      let item = row.menuItems["Copy address"].firstMatch
+    private func submenuIsOpen(of row: XCUIElement, showing anchor: String) -> Bool {
+      let item = row.menuItems[anchor].firstMatch
 
       return item.exists && item.isHittable
     }
@@ -224,11 +320,13 @@
     /// carries a submenu and they are all in the tree before any of them is shown, so
     /// that handed back menus that were never on screen, whose frame the capture was
     /// then cropped to.
-    private func openedSubmenu(of row: XCUIElement) throws -> XCUIElement {
+    private func openedSubmenu(
+      of row: XCUIElement, showing anchor: String
+    ) throws -> XCUIElement {
       let deadline = Date().addingTimeInterval(10)
 
       while Date() < deadline {
-        if submenuIsOpen(of: row) { return row.menus.firstMatch }
+        if submenuIsOpen(of: row, showing: anchor) { return row.menus.firstMatch }
 
         Thread.sleep(forTimeInterval: 0.5)
       }
@@ -312,6 +410,61 @@
       return window
     }
 
+    /// The About panel is a panel rather than a window, which XCUITest may report as
+    /// a dialog.
+    private func aboutPanel(of app: XCUIApplication) throws -> XCUIElement {
+      let candidates = [app.windows.firstMatch, app.dialogs.firstMatch]
+      let deadline = Date().addingTimeInterval(30)
+
+      while Date() < deadline {
+        if let panel = candidates.first(where: { $0.exists }) { return panel }
+
+        Thread.sleep(forTimeInterval: 0.5)
+      }
+
+      print("No About panel appeared; the app presents:\n\(app.debugDescription)")
+
+      throw AppScreenshotError.windowDidNotAppear
+    }
+
+    /// Waits until the panel draws the app icon, which macOS loads after the panel appears
+    /// and stands in for with a blank square until then.
+    private func waitForIcon(in panel: XCUIElement) throws {
+      let icon = panel.images.firstMatch
+      let deadline = Date().addingTimeInterval(10)
+
+      while Date() < deadline {
+        if icon.exists, hasColor(icon.screenshot().pngRepresentation) { return }
+
+        Thread.sleep(forTimeInterval: 0.5)
+      }
+
+      print("The About panel never drew its icon; it presents:\n\(panel.debugDescription)")
+
+      throw AppScreenshotError.windowDidNotAppear
+    }
+
+    /// Whether any pixel of a PNG is saturated, which the blank placeholder's are not.
+    private func hasColor(_ image: Data) -> Bool {
+      guard let bitmap = NSBitmapImageRep(data: image) else { return false }
+
+      for y in stride(from: 0, to: bitmap.pixelsHigh, by: 2) {
+        for x in stride(from: 0, to: bitmap.pixelsWide, by: 2) {
+          guard let pixel = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else {
+            continue
+          }
+
+          let red = pixel.redComponent
+          let green = pixel.greenComponent
+          let blue = pixel.blueComponent
+
+          if max(red, green, blue) - min(red, green, blue) > 0.3 { return true }
+        }
+      }
+
+      return false
+    }
+
     /// Opens the tab named `label` and waits for `anchor`, which only its own
     /// content carries.
     ///
@@ -325,9 +478,10 @@
       _ label: String, showing anchor: String, in window: XCUIElement
     ) throws {
       let candidates = [
+        window.toolbars.buttons[label],
+        window.toolbarButtons[label],
         window.tabs[label],
         window.tabGroups.buttons[label],
-        window.toolbars.buttons[label],
         window.radioButtons[label],
         window.buttons[label],
       ]

@@ -6,24 +6,29 @@ license = { workspace = true }
 
 [dependencies]
 anyhow = { workspace = true }
-axum = { workspace = true, features = ["http1", "tokio", "query"] }
 backoff = { workspace = true }
 bin-shared = { workspace = true }
 clap = { workspace = true, features = ["derive", "env"] }
+clock = { workspace = true }
 eventloop-budget = { workspace = true }
 futures = { workspace = true }
+git-sha = { workspace = true }
 logging = { workspace = true }
 mimalloc = { workspace = true }
 mio = { workspace = true, features = ["net"] }
 opentelemetry = { workspace = true, features = ["metrics"] }
-opentelemetry-otlp = { workspace = true, features = ["metrics", "grpc-tonic"] }
+opentelemetry-otlp = { workspace = true, features = ["metrics"] }
 opentelemetry_sdk = { workspace = true }
-phoenix-channel = { workspace = true }
+otel-attributes = { workspace = true }
+otel-azure-export = { workspace = true }
+otel-instruments = { workspace = true }
+portal-socket = { workspace = true }
 rand = { workspace = true }
-relay-proto = { workspace = true }
+relay-server-proto = { workspace = true }
 rustls = { workspace = true }
 secrecy = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
 socket-factory = { workspace = true }
 socket2 = { workspace = true }
 stun_codec = { workspace = true }
@@ -31,7 +36,6 @@ telemetry = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "time", "signal"] }
 tracing = { workspace = true, features = ["log"] }
 tracing-core = { workspace = true }
-tracing-opentelemetry = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter", "json", "fmt"] }
 url = { workspace = true }
 

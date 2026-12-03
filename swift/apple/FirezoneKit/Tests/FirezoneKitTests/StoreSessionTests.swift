@@ -35,19 +35,12 @@
       type: .dns
     )
 
-    private static let benchController = ConnectedDevice(
-      id: "a21c9663-4d0e-4f4a-a8fa-48790b1e5cef",
-      name: "bench-controller-01",
-      tunIPv4: "100.64.3.18",
-      tunIPv6: "fd00:2021:1111::12",
-      pools: ["Lab hardware", "Shared storage"]
-    )
-
     @Test("signing in starts the tunnel with the token")
     func signingInStartsTheTunnelWithTheToken() async throws {
       let app = try await signedOut()
 
-      try await app.store.signIn(token: Self.token)
+      try await app.store.signIn(
+        token: Self.token, signInSettings: app.store.configuration.signInSettings)
 
       let start = try #require(app.tunnel.starts.last)
       #expect(start["authentication"] as? String == "tokenAndCertificate")
@@ -55,25 +48,37 @@
       try await waitUntil { app.store.vpnStatus == .connected }
     }
 
+    @Test(
+      "sign-in uses its captured settings while saved edits remain available for the next sign-in")
+    func signingInUsesCapturedSettings() async throws {
+      let app = try await signedOut()
+      let configuration = app.store.configuration
+      let captured = configuration.signInSettings
+      configuration.authURL = "https://next.example.com"
+      configuration.apiURL = "wss://next.example.com"
+      configuration.accountSlug = "next-account"
+
+      try await app.store.signIn(token: Self.token, signInSettings: captured)
+
+      let start = try #require(app.tunnel.starts.last)
+      let settingsData = try #require(start["signInSettings"] as? Data)
+      #expect(try PropertyListDecoder().decode(SignInSettings.self, from: settingsData) == captured)
+      #expect(configuration.signedInWith == captured)
+      #expect(configuration.signInSettings.apiURL == "wss://next.example.com")
+      #expect(
+        configuration.toProviderConfiguration()[Configuration.Keys.apiURL]
+          == "wss://next.example.com")
+    }
+
     @Test("resources reach the store")
     func resourcesReachTheStore() async throws {
       let app = try await signedOut()
       app.tunnel.resources = [Self.engineeringWiki]
 
-      try await app.store.signIn(token: Self.token)
+      try await app.store.signIn(
+        token: Self.token, signInSettings: app.store.configuration.signInSettings)
 
       try await waitUntil { app.store.resourceList.asArray() == [Self.engineeringWiki] }
-    }
-
-    @Test("connected devices reach the store")
-    func connectedDevicesReachTheStore() async throws {
-      let app = try await signedOut()
-      app.tunnel.resources = [Self.engineeringWiki]
-      app.tunnel.connectedDevices = [Self.benchController]
-
-      try await app.store.signIn(token: Self.token)
-
-      try await waitUntil { app.store.connectedDevices == [Self.benchController] }
     }
 
     @Test(
@@ -85,7 +90,8 @@
       app.tunnel.actorName = "Jane Doe"
       app.tunnel.accountSlug = "acme-corp"
 
-      try await app.store.signIn(token: Self.token)
+      try await app.store.signIn(
+        token: Self.token, signInSettings: app.store.configuration.signInSettings)
 
       try await waitUntil { app.store.actorName == "Jane Doe" }
       #expect(app.store.sessionHeading == "Signed in as Jane Doe")
@@ -96,7 +102,8 @@
     func aLaterResourceUpdateReachesTheStore() async throws {
       let app = try await signedOut()
       app.tunnel.resources = []
-      try await app.store.signIn(token: Self.token)
+      try await app.store.signIn(
+        token: Self.token, signInSettings: app.store.configuration.signInSettings)
       try await waitUntil {
         if case .loaded = app.store.resourceList { return true }
         return false
@@ -110,7 +117,8 @@
     @Test("enabling the Internet Resource reaches the tunnel")
     func enablingTheInternetResourceReachesTheTunnel() async throws {
       let app = try await signedOut()
-      try await app.store.signIn(token: Self.token)
+      try await app.store.signIn(
+        token: Self.token, signInSettings: app.store.configuration.signInSettings)
       try await waitUntil { app.store.vpnStatus == .connected }
       // The setting is process-wide, so leave it the way the next test expects it.
       defer { app.store.configuration.internetResourceEnabled = false }
@@ -125,11 +133,32 @@
       }
     }
 
+    @Test("a new log filter reaches the tunnel")
+    func aNewLogFilterReachesTheTunnel() async throws {
+      let app = try await signedOut()
+      try await app.store.signIn(
+        token: Self.token, signInSettings: app.store.configuration.signInSettings)
+      try await waitUntil { app.store.vpnStatus == .connected }
+      // The setting is process-wide, so leave it the way the next test expects it.
+      let logFilter = app.store.configuration.logFilter
+      defer { app.store.configuration.logFilter = logFilter }
+
+      app.store.configuration.logFilter = "trace"
+
+      try await waitUntil {
+        app.tunnel.messages.contains {
+          if case .setLogFilter("trace") = $0 { return true }
+          return false
+        }
+      }
+    }
+
     @Test("an unreachable resource is reported by name")
     func anUnreachableResourceIsReported() async throws {
       let app = try await signedOut()
       app.tunnel.resources = [Self.engineeringWiki]
-      try await app.store.signIn(token: Self.token)
+      try await app.store.signIn(
+        token: Self.token, signInSettings: app.store.configuration.signInSettings)
       try await waitUntil { app.store.resourceList.asArray() == [Self.engineeringWiki] }
 
       app.tunnel.notifications = [
@@ -150,12 +179,15 @@
     func aDisconnectSaysWhyAndClearsTheSession() async throws {
       let app = try await signedOut()
       app.tunnel.resources = [Self.engineeringWiki]
-      try await app.store.signIn(token: Self.token)
+      try await app.store.signIn(
+        token: Self.token, signInSettings: app.store.configuration.signInSettings)
       try await waitUntil { app.store.resourceList.asArray() == [Self.engineeringWiki] }
 
       app.tunnel.disconnect(with: ConnlibError.disconnected("the portal hung up"))
 
-      try await waitUntil { app.notifications.shown.contains(.disconnected("the portal hung up")) }
+      try await waitUntil {
+        app.notifications.shown.contains(.disconnected("the portal hung up", requiresSignIn: false))
+      }
       #expect(app.store.vpnStatus == .disconnected)
       #expect(app.store.resourceList.asArray().isEmpty)
     }
@@ -163,12 +195,16 @@
     @Test("a disconnect that requires signing in again says so")
     func aDisconnectThatRequiresSigningInAgainSaysSo() async throws {
       let app = try await signedOut()
-      try await app.store.signIn(token: Self.token)
+      try await app.store.signIn(
+        token: Self.token, signInSettings: app.store.configuration.signInSettings)
       try await waitUntil { app.store.vpnStatus == .connected }
 
       app.tunnel.disconnect(with: ConnlibError.sessionExpired("your session expired"))
 
-      try await waitUntil { app.notifications.shown.contains(.signedOut("your session expired")) }
+      try await waitUntil {
+        app.notifications.shown.contains(
+          .disconnected("your session expired", requiresSignIn: true))
+      }
       #expect(app.store.vpnStatus == .disconnected)
     }
 
@@ -177,18 +213,34 @@
       let app = try await signedOut()
       app.tunnel.startFailure = ConnlibError.disconnected("connlib failed to start")
 
-      try await app.store.signIn(token: Self.token)
+      try await app.store.signIn(
+        token: Self.token, signInSettings: app.store.configuration.signInSettings)
 
       try await waitUntil {
-        app.notifications.shown.contains(.disconnected("connlib failed to start"))
+        app.notifications.shown.contains(
+          .disconnected("connlib failed to start", requiresSignIn: false))
       }
       #expect(app.store.vpnStatus == .disconnected)
+    }
+
+    @Test("a disconnect connlib did not word shows nothing")
+    func aDisconnectConnlibDidNotWordShowsNothing() async throws {
+      let app = try await signedOut()
+      try await app.store.signIn(
+        token: Self.token, signInSettings: app.store.configuration.signInSettings)
+      try await waitUntil { app.store.vpnStatus == .connected }
+
+      app.tunnel.disconnect(with: PacketTunnelProviderError.providerConfigurationIsInvalid)
+
+      try await waitUntil { app.store.vpnStatus == .disconnected }
+      #expect(app.notifications.shown.isEmpty)
     }
 
     @Test("signing out tells the tunnel and stops it without an alert")
     func signingOutTellsTheTunnelAndStopsIt() async throws {
       let app = try await signedOut()
-      try await app.store.signIn(token: Self.token)
+      try await app.store.signIn(
+        token: Self.token, signInSettings: app.store.configuration.signInSettings)
       try await waitUntil { app.store.vpnStatus == .connected }
 
       try await app.store.signOut()

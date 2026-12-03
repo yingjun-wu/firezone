@@ -1,5 +1,5 @@
 use connlib_model::{GatewayId, PublicKey, ResourceId};
-use std::{collections::BTreeSet, sync::Arc, time::Instant};
+use std::{collections::BTreeSet, sync::Arc};
 use tunnel::{
     ClientTunnel, GatewayTunnel,
     resource::{InternetResource, Resource},
@@ -7,18 +7,24 @@ use tunnel::{
 
 #[tokio::test]
 async fn edgewall_api_remains_accessible_through_tunnel() {
+    let clock = clock::Clock::new();
+    let now = clock.now();
+    let anchor = clock.anchor();
     let mut client = ClientTunnel::new(
         Arc::new(socket_factory::tcp),
         Arc::new(socket_factory::udp),
         BTreeSet::new(),
         false,
-        Instant::now(),
+        now,
+        anchor,
     );
     let mut gateway = GatewayTunnel::new(
         Arc::new(socket_factory::tcp),
         Arc::new(socket_factory::udp),
         BTreeSet::new(),
-        Instant::now(),
+        0,
+        now,
+        anchor,
     );
     assert_eq!(PublicKey::from(client.private_key()), client.public_key());
     assert_eq!(PublicKey::from(gateway.private_key()), gateway.public_key());

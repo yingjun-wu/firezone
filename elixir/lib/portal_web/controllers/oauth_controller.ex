@@ -13,6 +13,8 @@ defmodule PortalWeb.OAuthController do
   alias Portal.OAuth
   alias __MODULE__.Database
 
+  plug :reject_authorization_header when action in [:token, :revoke]
+
   @authorize_params ~w[client_id redirect_uri response_type scope resource code_challenge
                        code_challenge_method state]
 
@@ -27,8 +29,7 @@ defmodule PortalWeb.OAuthController do
   def start(conn, params) do
     # Resolved before sign-in on purpose. A bad client or redirect URI is the
     # caller's mistake, so saying so now beats making someone authenticate
-    # first. It also caches the client's metadata, which is what lets sign-in
-    # name the app it is being asked to connect.
+    # first. Nothing is cached until the signed-in consent screen.
     case OAuth.validate_client(params) do
       {:ok, client, _redirect_uri} -> choose_account(conn, params, client)
       {:error, error, description} -> render_error(conn, error, description)
@@ -55,20 +56,35 @@ defmodule PortalWeb.OAuthController do
 
   @spec revoke(Plug.Conn.t(), map()) :: Plug.Conn.t()
   def revoke(conn, params) do
-    :ok = OAuth.revoke(params["token"] || "")
+    :ok = OAuth.revoke(params["token"] || "", params)
 
     conn
     |> put_resp_header("cache-control", "no-store")
     |> send_resp(200, "")
   end
 
-  defp choose_account(conn, %{"account_id_or_slug" => slug} = params, client) when slug != "" do
+  # The supported methods carry client identity in the request body. A second
+  # authentication method must not be silently ignored.
+  defp reject_authorization_header(conn, _opts) do
+    if get_req_header(conn, "authorization") == [] do
+      conn
+    else
+      conn
+      |> send_oauth_error(400, "invalid_request", "Authorization headers are not supported.")
+      |> halt()
+    end
+  end
+
+  defp choose_account(conn, %{"account_id_or_slug" => slug} = params, client)
+       when is_binary(slug) and slug != "" do
     # Typed into the chooser. Checked here rather than redirected blindly: an
     # account that does not exist would otherwise surface as a crash on a
     # sign-in page the person never asked for.
-    case Database.fetch_account_by_id_or_slug(slug) do
+    case PortalWeb.Accounts.get_by_id_or_slug(slug) do
       %Portal.Account{} = account ->
-        redirect(conn, to: ~p"/#{account}/oauth/authorize?#{Map.take(params, @authorize_params)}")
+        conn
+        |> PortalWeb.Cookie.OAuthClient.put(client)
+        |> redirect(to: ~p"/#{account}/oauth/authorize?#{Map.take(params, @authorize_params)}")
 
       nil ->
         render_chooser(conn, params, client, "No account found for \"#{slug}\".")
@@ -82,7 +98,11 @@ defmodule PortalWeb.OAuthController do
       PortalWeb.Cookie.RecentAccounts.fetch(conn)
 
     case Database.get_accounts_by_ids(account_ids) do
-      [account] -> redirect(conn, to: ~p"/#{account}/oauth/authorize?#{query}")
+      [account] ->
+        conn
+        |> PortalWeb.Cookie.OAuthClient.put(client)
+        |> redirect(to: ~p"/#{account}/oauth/authorize?#{query}")
+
       accounts -> render_chooser(conn, params, client, nil, accounts)
     end
   end
@@ -130,15 +150,6 @@ defmodule PortalWeb.OAuthController do
     @moduledoc false
     import Ecto.Query
     alias Portal.Safe
-
-    def fetch_account_by_id_or_slug(id_or_slug) do
-      query =
-        if Portal.Repo.valid_uuid?(id_or_slug),
-          do: from(a in Portal.Account, where: a.id == ^id_or_slug or a.slug == ^id_or_slug),
-          else: from(a in Portal.Account, where: a.slug == ^id_or_slug)
-
-      query |> Safe.unscoped() |> Safe.one()
-    end
 
     def get_accounts_by_ids(account_ids) do
       from(accounts in Portal.Account, where: accounts.id in ^account_ids)

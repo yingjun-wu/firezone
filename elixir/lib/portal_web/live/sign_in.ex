@@ -4,6 +4,7 @@ defmodule PortalWeb.SignIn do
   alias Portal.{
     Safe,
     Google,
+    GitHub,
     EmailOTP,
     Entra,
     Okta,
@@ -13,28 +14,22 @@ defmodule PortalWeb.SignIn do
 
   alias __MODULE__.Database
 
-  def mount(%{"account_id_or_slug" => account_id_or_slug} = params, _session, socket) do
-    account = Database.get_account_by_id_or_slug!(account_id_or_slug)
-    mount_account(account, params, socket)
+  def mount(%{"account_id_or_slug" => account_id_or_slug} = params, session, socket) do
+    account = PortalWeb.Accounts.get_by_id_or_slug!(account_id_or_slug)
+    mount_account(account, params, session, socket)
   end
 
-  # The pending OAuth request rides through sign-in as redirect_to, so the app
-  # being connected can be named here. Read from the cache only: this page
-  # renders before the request has been validated, so it must not fetch.
-  defp connecting_client(%{"redirect_to" => redirect_to}) when is_binary(redirect_to) do
-    with %URI{path: path, query: query} when is_binary(query) <- URI.parse(redirect_to),
-         true <- String.ends_with?(path || "", "/oauth/authorize"),
-         %{"client_id" => client_id} <- URI.decode_query(query) do
-      Portal.OAuth.cached_client(client_id)
-    else
-      _other -> nil
-    end
+  @doc """
+  Used as the session function for the sign in live_session.
+  """
+  def live_session(conn) do
+    conn
+    |> PortalWeb.Cookie.LastUsedProvider.fetch_state()
+    |> Map.put("oauth_client", oauth_client(conn))
   end
 
-  defp connecting_client(_params), do: nil
-
-  defp mount_account(account, params, socket) do
-    connecting_client = connecting_client(params)
+  defp mount_account(account, params, session, socket) do
+    connecting_client = with_logo(session["oauth_client"])
 
     socket =
       assign(socket,
@@ -42,13 +37,16 @@ defmodule PortalWeb.SignIn do
         account: account,
         params: PortalWeb.Authentication.take_sign_in_params(params),
         connecting_client: connecting_client,
+        last_used_provider_id: session["last_used_provider_id"],
         google_auth_providers: auth_providers(account, Google.AuthProvider),
+        github_auth_providers: auth_providers(account, GitHub.AuthProvider),
         okta_auth_providers: auth_providers(account, Okta.AuthProvider),
         entra_auth_providers: auth_providers(account, Entra.AuthProvider),
         oidc_auth_providers: auth_providers(account, OIDC.AuthProvider),
         email_otp_auth_provider: auth_providers(account, EmailOTP.AuthProvider),
         userpass_auth_provider: auth_providers(account, Userpass.AuthProvider)
       )
+      |> hide_last_used_if_only_one_provider()
 
     if connecting_client do
       # Part of an app connection, so it keeps the centered look the consent
@@ -81,8 +79,8 @@ defmodule PortalWeb.SignIn do
           {String.upcase(String.first(@account.name))}
         </span>
       </div>
-      <div>
-        <h1 class="text-xl font-bold text-heading tracking-tight">
+      <div class="min-w-0">
+        <h1 class="text-xl font-bold text-heading tracking-tight break-words">
           Sign in to {@account.name}
         </h1>
         <p class="text-xs text-subtle mt-0.5">
@@ -99,6 +97,7 @@ defmodule PortalWeb.SignIn do
       <:item :if={
         Enum.any?(
           @google_auth_providers ++
+            @github_auth_providers ++
             @okta_auth_providers ++ @entra_auth_providers ++ @oidc_auth_providers
         )
       }>
@@ -108,6 +107,7 @@ defmodule PortalWeb.SignIn do
             account={@account}
             params={@params}
             provider={provider}
+            last_used={provider.id == @last_used_provider_id}
             type="google"
           >
             <:icon>
@@ -116,10 +116,24 @@ defmodule PortalWeb.SignIn do
           </.auth_button>
 
           <.auth_button
+            :for={provider <- @github_auth_providers}
+            account={@account}
+            params={@params}
+            provider={provider}
+            last_used={provider.id == @last_used_provider_id}
+            type="github"
+          >
+            <:icon>
+              <Core.provider_icon provider="github" size="md" />
+            </:icon>
+          </.auth_button>
+
+          <.auth_button
             :for={provider <- @okta_auth_providers}
             account={@account}
             params={@params}
             provider={provider}
+            last_used={provider.id == @last_used_provider_id}
             type="okta"
           >
             <:icon>
@@ -132,6 +146,7 @@ defmodule PortalWeb.SignIn do
             account={@account}
             params={@params}
             provider={provider}
+            last_used={provider.id == @last_used_provider_id}
             type="entra"
           >
             <:icon>
@@ -144,6 +159,7 @@ defmodule PortalWeb.SignIn do
             account={@account}
             params={@params}
             provider={provider}
+            last_used={provider.id == @last_used_provider_id}
             type="oidc"
           >
             <:icon>
@@ -156,6 +172,7 @@ defmodule PortalWeb.SignIn do
       <:item :if={@email_otp_auth_provider}>
         <.email_form
           provider={@email_otp_auth_provider}
+          last_used={@email_otp_auth_provider.id == @last_used_provider_id}
           account={@account}
           flash={@flash}
           params={@params}
@@ -165,6 +182,7 @@ defmodule PortalWeb.SignIn do
       <:item :if={@userpass_auth_provider}>
         <.userpass_form
           provider={@userpass_auth_provider}
+          last_used={@userpass_auth_provider.id == @last_used_provider_id}
           account={@account}
           flash={@flash}
           params={@params}
@@ -174,15 +192,16 @@ defmodule PortalWeb.SignIn do
 
     <div
       :if={!PortalWeb.Authentication.client_sign_in?(@params) and is_nil(@connecting_client)}
-      class="mt-8 pt-6 border-t border-border text-center"
+      id="sign-in-footer"
+      class="mt-8 text-center"
     >
-      <p class="text-xs text-subtle leading-relaxed">
+      <p class="text-sm text-subtle">
         Meant to sign in from a client instead?
         <Navigation.website_link path="/kb/client-apps">Read the docs.</Navigation.website_link>
       </p>
-      <p class="text-xs text-subtle mt-1.5">
+      <p class="text-sm text-subtle mt-1">
         Looking for a different account?
-        <Navigation.link href={~p"/"}>See recently used accounts.</Navigation.link>
+        <Navigation.link href={~p"/sign_in"}>See recently used accounts.</Navigation.link>
       </p>
     </div>
     """
@@ -202,6 +221,7 @@ defmodule PortalWeb.SignIn do
   attr :provider, :any, required: true
   attr :account, :any, required: true
   attr :params, :map, required: true
+  attr :last_used, :boolean, default: false
   slot :icon
 
   defp auth_button(assigns) do
@@ -211,7 +231,8 @@ defmodule PortalWeb.SignIn do
       href={~p"/#{@account}/sign_in/#{@type}/#{@provider.id}?#{@params}"}
     >
       {render_slot(@icon)}
-      <span class="flex-1">Continue with <strong>{@provider.name}</strong></span>
+      <span class="flex-1 min-w-0 break-words">Continue with <strong>{@provider.name}</strong></span>
+      <Core.badge :if={@last_used} type="primary" class="shrink-0">Last used</Core.badge>
       <Core.icon
         name="ri-arrow-right-s-line"
         class="w-5 h-5 text-subtle group-hover:text-brand group-hover:translate-x-0.5 transition-all shrink-0"
@@ -235,6 +256,9 @@ defmodule PortalWeb.SignIn do
       phx-hook="AttachDisableSubmit"
       phx-submit={JS.dispatch("form:disable_and_submit", to: "#userpass_form")}
     >
+      <Core.badge :if={assigns[:last_used]} type="primary" class="self-start mb-2 w-fit">
+        Last used
+      </Core.badge>
       <Form.input :for={{key, value} <- @params} type="hidden" name={key} value={value} />
       <input
         type="text"
@@ -275,6 +299,9 @@ defmodule PortalWeb.SignIn do
       phx-hook="AttachDisableSubmit"
       phx-submit={JS.dispatch("form:disable_and_submit", to: "#email_form")}
     >
+      <Core.badge :if={assigns[:last_used]} type="primary" class="self-start mb-2 w-fit">
+        Last used
+      </Core.badge>
       <Form.input :for={{key, value} <- @params} type="hidden" name={key} value={value} />
       <div class="flex gap-2">
         <input
@@ -282,7 +309,7 @@ defmodule PortalWeb.SignIn do
           name="email[email]"
           value={@email_form[:email].value}
           placeholder="you@example.com"
-          class="flex-1 px-3 py-2 text-sm rounded border bg-input border-input-border text-heading outline-none focus:border-border-focus focus:ring-1 focus:ring-border-focus/30 transition-colors placeholder:text-subtle"
+          class="flex-1 w-full min-w-0 px-3 py-2 text-sm rounded border bg-input border-input-border text-heading outline-none focus:border-border-focus focus:ring-1 focus:ring-border-focus/30 transition-colors placeholder:text-subtle"
           required
         />
         <button
@@ -304,22 +331,77 @@ defmodule PortalWeb.SignIn do
     end
   end
 
+  defp hide_last_used_if_only_one_provider(socket) do
+    a = socket.assigns
+
+    provider_count =
+      Enum.count(
+        a.google_auth_providers ++
+          a.github_auth_providers ++
+          a.okta_auth_providers ++
+          a.entra_auth_providers ++
+          a.oidc_auth_providers ++
+          Enum.reject([a.email_otp_auth_provider, a.userpass_auth_provider], &is_nil/1)
+      )
+
+    if provider_count > 1 do
+      socket
+    else
+      assign(socket, :last_used_provider_id, nil)
+    end
+  end
+
+  defp with_logo(%Portal.OAuthClient{client_id: client_id} = client) do
+    case Database.get_fresh_logo(client_id) do
+      %{logo_data: data, logo_content_type: type} ->
+        %{client | logo_data: data, logo_content_type: type}
+
+      nil -> client
+    end
+  end
+
+  defp with_logo(nil), do: nil
+
+  defp oauth_client(conn) do
+    with %{"redirect_to" => redirect_to} <- conn.query_params,
+         {:ok, client_id} <- redirect_client_id(redirect_to) do
+      PortalWeb.Cookie.OAuthClient.fetch(conn, client_id)
+    else
+      _other -> nil
+    end
+  end
+
+  defp redirect_client_id(redirect_to) when is_binary(redirect_to) do
+    with %URI{path: path, query: query} when is_binary(query) <- URI.parse(redirect_to),
+         true <- String.ends_with?(path || "", "/oauth/authorize"),
+         %{"client_id" => client_id} when is_binary(client_id) <- URI.decode_query(query) do
+      {:ok, client_id}
+    else
+      _other -> :error
+    end
+  end
+
+  defp redirect_client_id(_redirect_to), do: :error
+
   defmodule Database do
     import Ecto.Query
     alias Portal.Safe
-    alias Portal.Account
-
-    def get_account_by_id_or_slug!(id_or_slug) do
-      query =
-        if Portal.Repo.valid_uuid?(id_or_slug),
-          do: from(a in Account, where: a.id == ^id_or_slug),
-          else: from(a in Account, where: a.slug == ^id_or_slug)
-
-      query |> Safe.unscoped() |> Safe.one!()
-    end
 
     def get_auth_provider(account, module) do
       from(ap in module, where: ap.account_id == ^account.id and not ap.is_disabled)
+      |> Safe.unscoped()
+      |> Safe.one()
+    end
+
+    def get_fresh_logo(client_id) do
+      now = DateTime.utc_now()
+
+      from(clients in Portal.OAuthClient,
+        where: clients.client_id == ^client_id,
+        where: clients.metadata_expires_at > ^now,
+        where: not is_nil(clients.logo_data) and not is_nil(clients.logo_content_type),
+        select: map(clients, [:logo_data, :logo_content_type])
+      )
       |> Safe.unscoped()
       |> Safe.one()
     end

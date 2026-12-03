@@ -58,6 +58,28 @@ defmodule Portal.LoggerFiltersTest do
       end
     end
 
+    test "relevels Bandit HTTP/2 protocol stream errors to info" do
+      event =
+        bandit_event(%Bandit.HTTP2.Errors.StreamError{
+          message: "Field value contains invalid characters (RFC9113§8.2.1)",
+          error_code: Bandit.HTTP2.Errors.protocol_error(),
+          stream_id: 1
+        })
+
+      assert %{level: :info} = LoggerFilters.relevel_expected_client_errors(event, nil)
+    end
+
+    test "leaves Bandit HTTP/2 internal stream errors at error" do
+      event =
+        bandit_event(%Bandit.HTTP2.Errors.StreamError{
+          message: "boom",
+          error_code: Bandit.HTTP2.Errors.internal_error(),
+          stream_id: 1
+        })
+
+      assert LoggerFilters.relevel_expected_client_errors(event, nil) == :ignore
+    end
+
     test "relevels a closed socket lookup reported by Bandit to info" do
       event =
         bandit_event(%Bandit.TransportError{message: "Unable to obtain conn_data", error: :einval})
@@ -86,6 +108,18 @@ defmodule Portal.LoggerFiltersTest do
 
         assert %{level: :info} = LoggerFilters.relevel_expected_client_errors(event, nil)
       end
+    end
+
+    test "relevels TLS received on the clear HTTP port to info" do
+      event = clear_channel_tls_event("Connection that looks like TLS received on a clear channel")
+
+      assert %{level: :info} = LoggerFilters.relevel_expected_client_errors(event, nil)
+    end
+
+    test "leaves other Bandit connection warnings at warning" do
+      event = clear_channel_tls_event("some other warning")
+
+      assert LoggerFilters.relevel_expected_client_errors(event, nil) == :ignore
     end
 
     test "leaves terminations of other labeled processes at error" do
@@ -161,6 +195,17 @@ defmodule Portal.LoggerFiltersTest do
            reason: reason
          }},
       meta: %{domain: [:otp]}
+    }
+  end
+
+  defp clear_channel_tls_event(message) do
+    %{
+      level: :warning,
+      msg: {:string, message},
+      meta: %{
+        domain: [:elixir, :bandit],
+        mfa: {Bandit.InitialHandler, :handle_connection, 2}
+      }
     }
   end
 

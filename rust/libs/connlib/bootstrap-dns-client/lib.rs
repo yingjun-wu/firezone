@@ -65,6 +65,9 @@ impl BootstrapDnsClient {
         }
     }
 
+    /// Resolves `host` to its IP addresses.
+    ///
+    /// An IP literal, including a bracketed IPv6 address, resolves to itself without sending a query.
     pub fn resolve<H>(&self, host: H) -> impl Future<Output = Result<Vec<IpAddr>>> + use<H>
     where
         H: Into<Cow<'static, str>>,
@@ -75,6 +78,10 @@ impl BootstrapDnsClient {
         let host = host.into();
 
         async move {
+            if let Some(ip) = ip_literal(&host) {
+                return Ok(vec![ip]);
+            }
+
             anyhow::ensure!(!servers.is_empty(), "No servers specified");
 
             let domain =
@@ -124,6 +131,14 @@ impl BootstrapDnsClient {
             Ok(extract_ips(tcp_responses))
         }
     }
+}
+
+fn ip_literal(host: &str) -> Option<IpAddr> {
+    host.strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host)
+        .parse()
+        .ok()
 }
 
 /// Dispatches each `(server, query)` pair concurrently and collects every response.
@@ -224,14 +239,23 @@ async fn send_query_udp(
         .bind(unspecified_bind_addr(server))
         .context("Failed to bind UDP socket")?;
 
-    let response = tokio::time::timeout(
-        BootstrapDnsClient::TIMEOUT,
-        udp_socket.handshake::<BUF_SIZE>(server, &query.into_bytes()),
-    )
+    let response = tokio::time::timeout(BootstrapDnsClient::TIMEOUT, async {
+        let socket = udp_socket.connect(server).await?;
+        socket.send(query.as_bytes()).await?;
+
+        let mut buffer = vec![0u8; BUF_SIZE];
+
+        loop {
+            let len = socket.recv(&mut buffer).await?;
+
+            match dns_types::Response::parse_answer(&buffer[..len], &query) {
+                Ok(response) => return anyhow::Ok(response),
+                Err(e) => tracing::trace!(%server, "Ignoring UDP DNS reply: {e}"),
+            }
+        }
+    })
     .await
     .with_context(|| format!("DNS query to host {server} timed out"))??;
-
-    let response = dns_types::Response::parse(&response).context("Failed to parse DNS response")?;
 
     Ok(response)
 }
@@ -308,6 +332,21 @@ mod tests {
         let ips = client.resolve("example.com").await;
 
         assert_eq!(ips.unwrap_err().to_string(), "No servers specified")
+    }
+
+    #[tokio::test]
+    async fn resolves_ip_literals_without_servers() {
+        let client = BootstrapDnsClient::new(
+            Arc::new(socket_factory::udp),
+            Arc::new(socket_factory::tcp),
+            vec![],
+        );
+
+        let ipv4 = client.resolve("192.0.2.1").await.unwrap();
+        let ipv6 = client.resolve("[2001:db8::1]").await.unwrap();
+
+        assert_eq!(ipv4, vec![IpAddr::from([192, 0, 2, 1])]);
+        assert_eq!(ipv6, vec![IpAddr::from([0x2001, 0xdb8, 0, 0, 0, 0, 0, 1])]);
     }
 
     #[tokio::test]

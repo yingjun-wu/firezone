@@ -26,19 +26,42 @@ defmodule Portal.Workers.OutboundEmail do
     :ok
   end
 
+  # A bcc-only email sent through Resend comes back as one result per recipient.
+  defp persist_delivery_result({:ok, responses}, account_id, email) when is_list(responses) do
+    Enum.reduce_while(responses, :ok, fn response, :ok ->
+      case persist_tracked(response, account_id, email.subject, response.recipients) do
+        :ok -> {:cont, :ok}
+        discard -> {:halt, discard}
+      end
+    end)
+  end
+
   defp persist_delivery_result({:ok, response}, account_id, email) do
+    persist_tracked(response, account_id, email.subject, email_addresses(email))
+  end
+
+  defp persist_delivery_result({:error, reason}, account_id, _email) do
+    Logger.error("Queued email delivery failed",
+      account_id: account_id,
+      reason: inspect(reason)
+    )
+
+    {:error, reason}
+  end
+
+  defp persist_tracked(response, account_id, subject, recipients) do
     with message_id when is_binary(message_id) <- response_message_id(response),
          {:ok, _} <-
            Mailer.insert_tracked_delivery(
              account_id,
              message_id,
-             email.subject,
-             email_addresses(email)
+             subject,
+             recipients
            ) do
       :ok
     else
       nil ->
-        Logger.error("ACS queued email response did not include a message id",
+        Logger.error("Queued email response did not include a message id",
           account_id: account_id,
           response: inspect(response)
         )
@@ -54,15 +77,6 @@ defmodule Portal.Workers.OutboundEmail do
 
         {:discard, {:track_delivery, reason}}
     end
-  end
-
-  defp persist_delivery_result({:error, reason}, account_id, _email) do
-    Logger.error("Queued email delivery failed",
-      account_id: account_id,
-      reason: inspect(reason)
-    )
-
-    {:error, reason}
   end
 
   defp email_addresses(%Swoosh.Email{} = email) do
@@ -85,11 +99,17 @@ defmodule Portal.Workers.OutboundEmail do
     |> maybe_put_recipients(:to, request["to"] || [])
     |> maybe_put_recipients(:cc, request["cc"] || [])
     |> maybe_put_recipients(:bcc, request["bcc"] || [])
+    |> maybe_put_reply_to(request["reply_to"] || [])
     |> Swoosh.Email.from({from["name"], from["address"]})
     |> Swoosh.Email.subject(subject)
     |> Swoosh.Email.html_body(html_body)
     |> Swoosh.Email.text_body(text_body)
   end
+
+  defp maybe_put_reply_to(email, []), do: email
+
+  defp maybe_put_reply_to(email, [%{"name" => name, "address" => address} | _]),
+    do: Swoosh.Email.reply_to(email, {name, address})
 
   defp maybe_put_recipients(email, _field, []), do: email
 
@@ -107,8 +127,13 @@ defmodule Portal.Workers.OutboundEmail do
   defp response_message_id(response) when is_map(response), do: response[:id] || response["id"]
   defp response_message_id(_response), do: nil
 
+  # ACS reads operation_id and Resend reads idempotency_key, so a retried job sends once.
   defp put_operation_id(%Swoosh.Email{} = email, job_id) do
-    Swoosh.Email.put_provider_option(email, :operation_id, job_operation_id(job_id))
+    operation_id = job_operation_id(job_id)
+
+    email
+    |> Swoosh.Email.put_provider_option(:operation_id, operation_id)
+    |> Swoosh.Email.put_provider_option(:idempotency_key, operation_id)
   end
 
   defp job_operation_id(job_id) do

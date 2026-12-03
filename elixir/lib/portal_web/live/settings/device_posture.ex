@@ -3,26 +3,24 @@ defmodule PortalWeb.Settings.DevicePosture do
 
   import Ecto.Changeset
 
-  alias Portal.{Changes.Change, Defender, PostureProvider, Intune, Iru, Santa, SentinelOne, PubSub}
+  alias Portal.{Changes.Change, Defender, PostureProvider, Intune, Iru, Santa, SentinelOne, Sophos, PubSub}
   alias Portal.Mailer.PostureProviderInterestEmail
+  alias PortalWeb.Settings.Components, as: SettingsComponents
   alias __MODULE__.Database
 
   require Logger
 
   @feature_disabled "Device posture is not enabled for your account."
 
-  @types ~w[intune iru defender santa sentinelone]
+  @types ~w[intune iru defender santa sentinelone sophos]
+
+  @form_events ~w[validate start_verification reset_verification submit]
 
   @coming_soon_providers [
     %{
       type: "crowdstrike",
       title: "CrowdStrike Falcon",
       description: "Register interest in CrowdStrike Falcon endpoint posture support."
-    },
-    %{
-      type: "sophos",
-      title: "Sophos XDR",
-      description: "Register interest in Sophos XDR endpoint posture support."
     },
     %{
       type: "jamf",
@@ -60,7 +58,8 @@ defmodule PortalWeb.Settings.DevicePosture do
     "iru" => ~w[name region subdomain api_token]a,
     "defender" => ~w[name]a,
     "santa" => ~w[name api_url api_key]a,
-    "sentinelone" => ~w[name management_url api_token]a
+    "sentinelone" => ~w[name management_url api_token]a,
+    "sophos" => ~w[name client_id client_secret]a
   }
 
   # Set by the verification flow rather than by an input, so they have to be
@@ -70,7 +69,8 @@ defmodule PortalWeb.Settings.DevicePosture do
     "iru" => ~w[is_verified]a,
     "defender" => ~w[tenant_id is_verified]a,
     "santa" => ~w[is_verified]a,
-    "sentinelone" => ~w[is_verified]a
+    "sentinelone" => ~w[is_verified]a,
+    "sophos" => ~w[tenant_id data_region_url is_verified]a
   }
 
   # What the Iru test call used, so a change to any of them means the tenant
@@ -78,6 +78,9 @@ defmodule PortalWeb.Settings.DevicePosture do
   @iru_verification_fields ~w[region subdomain api_token]a
   @santa_verification_fields ~w[api_url api_key]a
   @sentinelone_verification_fields ~w[management_url api_token]a
+  @sophos_verification_fields ~w[client_id client_secret]a
+
+  @secret_fields ~w[api_token api_key client_secret]a
 
   def mount(_params, _session, socket) do
     if connected?(socket) do
@@ -96,6 +99,7 @@ defmodule PortalWeb.Settings.DevicePosture do
        pending_verification: nil,
        verifying: false,
        open_provider_actions_id: nil,
+       pending_confirm: nil,
        coming_soon_providers: @coming_soon_providers,
        feedback_enabled?: PostureProviderInterestEmail.enabled?(),
        feedback_max_length: @feedback_max_length,
@@ -103,7 +107,8 @@ defmodule PortalWeb.Settings.DevicePosture do
        feedback_sent?: false,
        feedback_error: nil
      )
-     |> init()}
+     |> init_if_connected()
+     |> PortalWeb.Live.Helpers.drop_stale_events(&stale_event?/2)}
   end
 
   def handle_params(_params, _url, %{assigns: %{live_action: :select_type}} = socket) do
@@ -321,6 +326,11 @@ defmodule PortalWeb.Settings.DevicePosture do
     {:noreply, assign(socket, verification_error: nil, verifying: true)}
   end
 
+  def handle_event("start_verification", _params, %{assigns: %{type: "sophos"}} = socket) do
+    send(self(), :verify_sophos)
+    {:noreply, assign(socket, verification_error: nil, verifying: true)}
+  end
+
   def handle_event("start_verification", _params, socket) do
     verification_type = entra_verification_type(socket.assigns.type)
 
@@ -333,7 +343,10 @@ defmodule PortalWeb.Settings.DevicePosture do
            PortalWeb.OIDC.sign_verification_state(
              lv_pid_string,
              PortalWeb.OIDC.verification_state_type(verification_type),
-             %{verification_ref: verification_ref}
+             %{
+               verification_ref: verification_ref,
+               session: PortalWeb.OIDC.verification_session(socket.assigns.subject)
+             }
            ),
          {:ok, uri} <-
            PortalWeb.OIDC.build_verification_uri(
@@ -461,23 +474,28 @@ defmodule PortalWeb.Settings.DevicePosture do
     end
   end
 
-  def handle_event("delete", %{"id" => id}, %{assigns: %{type: type}} = socket)
-      when type in @types do
-    provider = Database.get_provider!(type, id, socket.assigns.subject)
+  def handle_event("request_confirm", %{"id" => id, "action" => "delete"}, socket) do
+    policy_count = referencing_policy_count(id, socket)
 
-    case Database.delete_provider(provider, socket.assigns.subject) do
-      {:ok, _provider} ->
-        {:noreply,
-         socket
-         |> init()
-         |> put_flash(:success, "Posture provider deleted.")
-         |> push_patch(to: index_path(socket))}
+    {:noreply,
+     assign(socket,
+       pending_confirm: %{id: id, action: "delete", policy_count: policy_count},
+       open_provider_actions_id: nil
+     )}
+  end
 
-      {:error, :feature_disabled} ->
-        {:noreply, put_flash(socket, :error, @feature_disabled)}
+  def handle_event("cancel_confirm", _params, socket) do
+    {:noreply, assign(socket, pending_confirm: nil)}
+  end
 
-      {:error, _reason} ->
-        {:noreply, put_flash(socket, :error, "Could not delete the provider.")}
+  def handle_event("delete", %{"id" => id}, socket) do
+    socket = assign(socket, pending_confirm: nil)
+    provider = Enum.find(socket.assigns.providers, &(&1.id == id))
+
+    if provider do
+      delete_provider(provider, socket)
+    else
+      {:noreply, put_flash(socket, :error, "Could not delete the provider.")}
     end
   end
 
@@ -521,7 +539,11 @@ defmodule PortalWeb.Settings.DevicePosture do
 
     case Santa.APIClient.test_connection(client) do
       :ok ->
-        attrs = Map.put(changeset.changes, :is_verified, true)
+        # Only what the browser typed is carried; a stored key typed again is not a change.
+        attrs =
+          changeset.changes
+          |> Map.put(:is_verified, true)
+          |> Map.put(:api_key, Map.get(changeset.params || %{}, "api_key", ""))
 
         {:noreply,
          assign(socket,
@@ -549,7 +571,10 @@ defmodule PortalWeb.Settings.DevicePosture do
 
     case SentinelOne.APIClient.test_connection(client) do
       :ok ->
-        attrs = Map.put(changeset.changes, :is_verified, true)
+        attrs =
+          changeset.changes
+          |> Map.put(:is_verified, true)
+          |> Map.put(:api_token, Map.get(changeset.params || %{}, "api_token", ""))
 
         {:noreply,
          assign(socket,
@@ -566,6 +591,36 @@ defmodule PortalWeb.Settings.DevicePosture do
            verifying: false,
            verification_error: sentinelone_verification_error(reason)
          )}
+    end
+  end
+
+  def handle_info(:verify_sophos, socket) do
+    changeset = socket.assigns.form.source
+
+    case Sophos.APIClient.verify(
+           get_field(changeset, :client_id),
+           get_field(changeset, :client_secret)
+         ) do
+      {:ok, %{tenant_id: tenant_id, data_region_url: data_region_url}} ->
+        attrs =
+          Map.merge(changeset.changes, %{
+            tenant_id: tenant_id,
+            data_region_url: data_region_url,
+            is_verified: true
+          })
+
+        {:noreply,
+         assign(socket,
+           form: to_form(provider_changeset(changeset.data, "sophos", attrs), as: :provider),
+           verification_error: nil,
+           verifying: false
+         )}
+
+      {:error, reason} ->
+        Logger.info("Failed to verify Sophos provider", reason: inspect(reason))
+
+        {:noreply,
+         assign(socket, verifying: false, verification_error: sophos_verification_error(reason))}
     end
   end
 
@@ -648,68 +703,77 @@ defmodule PortalWeb.Settings.DevicePosture do
           <div class="flex items-center justify-between px-6 py-3 border-b border-border shrink-0">
             <div class="flex items-center gap-2">
               <h2 class="text-xs font-semibold text-heading">Posture Providers</h2>
-              <span class="text-xs text-subtle tabular-nums">{length(@providers)}</span>
+              <span :if={@providers} class="text-xs text-subtle tabular-nums">
+                {length(@providers)}
+              </span>
             </div>
-            <Navigation.link
-              patch={~p"/#{@account}/settings/device_posture/new"}
-              class="flex items-center gap-1 px-2.5 py-1 rounded text-xs border border-border-strong text-body hover:text-heading hover:border-border-emphasis bg-surface transition-colors"
-            >
-              <Core.icon name="ri-add-line" class="w-3 h-3" /> Add posture provider
-            </Navigation.link>
+            <div class="flex items-center gap-2">
+              <Navigation.docs_action show_label path="/device-posture" />
+              <Navigation.link
+                patch={~p"/#{@account}/settings/device_posture/new"}
+                class="flex items-center gap-1 px-2.5 py-1 rounded text-xs border border-border-strong text-body hover:text-heading hover:border-border-emphasis bg-surface transition-colors"
+              >
+                <Core.icon name="ri-add-line" class="w-3 h-3" /> Add posture provider
+              </Navigation.link>
+            </div>
           </div>
 
           <div class="flex-1 overflow-auto">
-            <%= if Enum.empty?(@providers) do %>
-              <div class="flex items-center justify-center h-full">
-                <div class="flex flex-col items-center gap-3 py-16">
-                  <div class="w-9 h-9 rounded-lg border border-border bg-raised flex items-center justify-center">
-                    <Core.icon name="ri-shield-star-line" class="w-5 h-5 text-subtle" />
+            <%= cond do %>
+              <% is_nil(@providers) -> %>
+                <SettingsComponents.skeleton id="providers-skeleton" />
+              <% Enum.empty?(@providers) -> %>
+                <div class="flex items-center justify-center h-full">
+                  <div class="flex flex-col items-center gap-3 py-16">
+                    <div class="w-9 h-9 rounded-lg border border-border bg-raised flex items-center justify-center">
+                      <Core.icon name="ri-shield-star-line" class="w-5 h-5 text-subtle" />
+                    </div>
+                    <div class="text-center">
+                      <p class="text-sm font-medium text-heading">No posture providers yet</p>
+                      <p class="text-xs text-subtle mt-0.5">
+                        Add a posture provider to allow device health checks before granting access.
+                      </p>
+                    </div>
+                    <Navigation.link
+                      patch={~p"/#{@account}/settings/device_posture/new"}
+                      class="flex items-center gap-1 px-2.5 py-1 rounded text-xs border border-border-strong text-body hover:text-heading hover:border-border-emphasis bg-surface transition-colors"
+                    >
+                      <Core.icon name="ri-add-line" class="w-3 h-3" /> Add posture provider
+                    </Navigation.link>
                   </div>
-                  <div class="text-center">
-                    <p class="text-sm font-medium text-heading">No posture providers yet</p>
-                    <p class="text-xs text-subtle mt-0.5">
-                      Add a posture provider to allow device health checks before granting access.
-                    </p>
-                  </div>
-                  <Navigation.link
-                    patch={~p"/#{@account}/settings/device_posture/new"}
-                    class="flex items-center gap-1 px-2.5 py-1 rounded text-xs border border-border-strong text-body hover:text-heading hover:border-border-emphasis bg-surface transition-colors"
-                  >
-                    <Core.icon name="ri-add-line" class="w-3 h-3" /> Add posture provider
-                  </Navigation.link>
                 </div>
-              </div>
-            <% else %>
-              <table class="w-full text-sm border-collapse">
-                <thead class="sticky top-0 z-10 bg-raised">
-                  <tr class="border-b border-border-strong">
-                    <th class="px-6 py-2.5 text-left text-[10px] font-semibold tracking-widest uppercase text-subtle w-64">
-                      Provider
-                    </th>
-                    <th class="px-6 py-2.5 text-left text-[10px] font-semibold tracking-widest uppercase text-subtle w-28">
-                      Status
-                    </th>
-                    <th class="px-6 py-2.5 text-left text-[10px] font-semibold tracking-widest uppercase text-subtle w-48">
-                      Tenant
-                    </th>
-                    <th class="px-6 py-2.5 text-left text-[10px] font-semibold tracking-widest uppercase text-subtle w-28">
-                      Devices
-                    </th>
-                    <th class="px-6 py-2.5 text-left text-[10px] font-semibold tracking-widest uppercase text-subtle w-40">
-                      Last Synced
-                    </th>
-                    <th class="px-6 py-2.5 w-14"></th>
-                  </tr>
-                </thead>
-                <tbody>
-                  <.provider_row
-                    :for={provider <- @providers}
-                    account={@account}
-                    provider={provider}
-                    open_actions_id={@open_provider_actions_id}
-                  />
-                </tbody>
-              </table>
+              <% true -> %>
+                <table class="w-full text-sm border-collapse">
+                  <thead class="sticky top-0 z-10 bg-raised">
+                    <tr class="border-b border-border-strong">
+                      <th class="px-6 py-2.5 text-left text-[10px] font-semibold tracking-widest uppercase text-subtle w-64">
+                        Provider
+                      </th>
+                      <th class="px-6 py-2.5 text-left text-[10px] font-semibold tracking-widest uppercase text-subtle w-28">
+                        Status
+                      </th>
+                      <th class="px-6 py-2.5 text-left text-[10px] font-semibold tracking-widest uppercase text-subtle w-48">
+                        Tenant
+                      </th>
+                      <th class="px-6 py-2.5 text-left text-[10px] font-semibold tracking-widest uppercase text-subtle w-28">
+                        Devices
+                      </th>
+                      <th class="px-6 py-2.5 text-left text-[10px] font-semibold tracking-widest uppercase text-subtle w-40">
+                        Last Synced
+                      </th>
+                      <th class="px-6 py-2.5 w-14"></th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <.provider_row
+                      :for={provider <- @providers}
+                      account={@account}
+                      provider={provider}
+                      open_actions_id={@open_provider_actions_id}
+                      pending_confirm={@pending_confirm}
+                    />
+                  </tbody>
+                </table>
             <% end %>
           </div>
         </div>
@@ -807,6 +871,20 @@ defmodule PortalWeb.Settings.DevicePosture do
                   </span>
                   <span class="text-xs text-body">
                     Sync endpoint agents and posture from a SentinelOne tenant.
+                  </span>
+                </Navigation.link>
+              </li>
+              <li>
+                <Navigation.link
+                  patch={~p"/#{@account}/settings/device_posture/sophos/new"}
+                  class={select_type_classes()}
+                >
+                  <span class="flex items-center gap-3 w-2/5 shrink-0">
+                    <Core.provider_icon provider="sophos" size="xl" />
+                    <span class="text-sm font-medium text-heading">Sophos XDR</span>
+                  </span>
+                  <span class="text-xs text-body">
+                    Sync endpoints and their health from a Sophos Central tenant.
                   </span>
                 </Navigation.link>
               </li>
@@ -921,35 +999,24 @@ defmodule PortalWeb.Settings.DevicePosture do
             <.provider_form
               form={@form}
               type={@type}
-              editing?={@live_action == :edit}
               verification_error={@verification_error}
               verifying={@verifying}
             />
           </div>
 
-          <div class="shrink-0 flex items-center justify-between gap-2 px-5 py-4 border-t border-border">
-            <Form.button
-              :if={@live_action == :edit}
-              type="button"
-              style="danger"
-              phx-click="delete"
-              phx-value-id={@provider.id}
-              data-confirm="Delete this provider and all devices synced from it?"
+          <Form.panel_footer>
+            <Form.panel_footer_button type="button" phx-click="close_panel">
+              Cancel
+            </Form.panel_footer_button>
+            <Form.panel_footer_button
+              form="device-posture-form"
+              type="submit"
+              style="primary"
+              disabled={not @form.source.valid?}
             >
-              Delete
-            </Form.button>
-            <div class="ml-auto flex items-center gap-2">
-              <Form.button type="button" phx-click="close_panel">Cancel</Form.button>
-              <Form.button
-                form="device-posture-form"
-                type="submit"
-                style="primary"
-                disabled={not @form.source.valid?}
-              >
-                {if @live_action == :new, do: "Create", else: "Save"}
-              </Form.button>
-            </div>
-          </div>
+              {if @live_action == :new, do: "Create", else: "Save"}
+            </Form.panel_footer_button>
+          </Form.panel_footer>
         </div>
       </div>
     </div>
@@ -1071,39 +1138,75 @@ defmodule PortalWeb.Settings.DevicePosture do
   attr :provider, :map, required: true
   attr :account, :map, required: true
   attr :open_actions_id, :string, default: nil
+  attr :pending_confirm, :map, default: nil
 
   defp provider_row(assigns) do
+    assigns =
+      assign(assigns,
+        is_pending_delete: pending_delete?(assigns.provider, assigns.pending_confirm),
+        referencing_policy_count: pending_policy_count(assigns.pending_confirm)
+      )
+
     ~H"""
-    <tr class="border-b border-border hover:bg-raised">
+    <tr class={[
+      "border-b transition-colors",
+      @is_pending_delete && "border-danger/30 bg-danger-light",
+      !@is_pending_delete && "border-border hover:bg-raised"
+    ]}>
       <td class="px-6 py-3">
         <div class="flex items-center gap-3">
           <Core.provider_icon provider={@provider.type} size="lg" />
           <div class="min-w-0">
-            <span class="text-sm font-medium text-heading truncate block" title={@provider.name}>
+            <span
+              class={[
+                "text-sm font-medium truncate block",
+                (@is_pending_delete && "text-danger") || "text-heading"
+              ]}
+              title={@provider.name}
+            >
               {@provider.name}
             </span>
             <span class="text-xs text-subtle">{provider_title(@provider.type)}</span>
           </div>
         </div>
       </td>
-      <td class="px-6 py-3 w-28">
+      <td :if={@is_pending_delete} colspan="5" class="px-6 py-3">
+        <div class="flex items-center gap-4">
+          <div class="text-xs text-danger space-y-1">
+            <p>Delete this provider and all devices synced from it? This cannot be undone.</p>
+            <p :if={@referencing_policy_count > 0} id={"provider-#{@provider.id}-policy-warning"}>
+              {@referencing_policy_count} {ngettext("policy uses", "policies use", @referencing_policy_count)}
+              {provider_title(@provider.type)} posture rules and will need to be updated.
+            </p>
+          </div>
+          <div class="flex items-center gap-2 ml-auto shrink-0">
+            <Form.button phx-click="cancel_confirm" size="xs">
+              Cancel
+            </Form.button>
+            <Form.button phx-click="delete" phx-value-id={@provider.id} size="xs" style="danger">
+              Delete
+            </Form.button>
+          </div>
+        </div>
+      </td>
+      <td :if={not @is_pending_delete} class="px-6 py-3 w-28">
         <.provider_status provider={@provider} />
       </td>
-      <td class="px-6 py-3 w-48">
+      <td :if={not @is_pending_delete} class="px-6 py-3 w-48">
         <span class="text-sm text-body font-mono truncate block">
           {@provider.identifier || "—"}
         </span>
       </td>
-      <td class="px-6 py-3 w-28 text-sm text-heading tabular-nums">
+      <td :if={not @is_pending_delete} class="px-6 py-3 w-28 text-sm text-heading tabular-nums">
         {@provider.devices_count}
       </td>
-      <td class="px-6 py-3 w-40">
+      <td :if={not @is_pending_delete} class="px-6 py-3 w-40">
         <span :if={@provider.synced_at} class="text-xs text-body">
           <Core.relative_datetime datetime={@provider.synced_at} />
         </span>
         <span :if={is_nil(@provider.synced_at)} class="text-xs text-subtle">Never</span>
       </td>
-      <td class="px-6 py-3 w-14">
+      <td :if={not @is_pending_delete} class="px-6 py-3 w-14">
         <div class="flex justify-end">
           <Core.actions_dropdown
             open={@open_actions_id == @provider.id}
@@ -1145,10 +1248,19 @@ defmodule PortalWeb.Settings.DevicePosture do
               class="flex items-center gap-2.5 w-full px-3 py-2 text-xs text-left hover:bg-raised transition-colors text-body"
             >
               <Core.icon
-                name={if @provider.is_disabled, do: "ri-play-line", else: "ri-pause-line"}
+                name={if @provider.is_disabled, do: "ri-play-circle-line", else: "ri-pause-circle-line"}
                 class="w-3.5 h-3.5 shrink-0"
               />
               {if @provider.is_disabled, do: "Enable", else: "Disable"}
+            </button>
+            <button
+              type="button"
+              phx-click="request_confirm"
+              phx-value-id={@provider.id}
+              phx-value-action="delete"
+              class="flex items-center gap-2.5 w-full px-3 py-2 text-xs text-left hover:bg-raised transition-colors text-error"
+            >
+              <Core.icon name="ri-delete-bin-line" class="w-3.5 h-3.5 shrink-0" /> Delete
             </button>
           </Core.actions_dropdown>
         </div>
@@ -1187,7 +1299,6 @@ defmodule PortalWeb.Settings.DevicePosture do
 
   attr :form, :map, required: true
   attr :type, :string, required: true
-  attr :editing?, :boolean, default: false
   attr :verification_error, :string, default: nil
   attr :verifying, :boolean, default: false
 
@@ -1237,13 +1348,11 @@ defmodule PortalWeb.Settings.DevicePosture do
         </label>
         <Form.input
           field={@form[:api_key]}
-          value={typed_api_key(@form)}
           type="password"
           autocomplete="off"
           phx-debounce="300"
           data-1p-ignore
-          placeholder={if @editing?, do: "Leave blank to keep the current key"}
-          required={not @editing?}
+          required
         />
         <p class="mt-1 text-xs text-subtle">
           Create a read-only key in Workshop under API Keys. It must be able to call
@@ -1273,13 +1382,11 @@ defmodule PortalWeb.Settings.DevicePosture do
         </label>
         <Form.input
           field={@form[:api_token]}
-          value={typed_api_token(@form)}
           type="password"
           autocomplete="off"
           phx-debounce="300"
           data-1p-ignore
-          placeholder={if @editing?, do: "Leave blank to keep the current token"}
-          required={not @editing?}
+          required
         />
         <p class="mt-1 text-xs text-subtle">
           Generate a token for a dedicated SentinelOne service user that can view endpoints.
@@ -1290,6 +1397,46 @@ defmodule PortalWeb.Settings.DevicePosture do
           </p>
           <p class="mt-1 text-xs font-mono text-body">
             GET {SentinelOne.APIClient.agents_path()}
+          </p>
+        </div>
+      </div>
+
+      <div :if={@type == "sophos"}>
+        <Form.input
+          field={@form[:client_id]}
+          type="text"
+          label="Client ID"
+          autocomplete="off"
+          phx-debounce="300"
+          required
+        />
+        <p class="mt-1 text-xs text-subtle">
+          Create tenant API credentials with the Service Principal Read-Only role in Sophos
+          Central under Global Settings > Access Control > API Credentials.
+        </p>
+      </div>
+
+      <div :if={@type == "sophos"}>
+        <label for={@form[:client_secret].id} class="block text-xs font-medium text-body mb-1.5">
+          Client Secret <span class="text-error">*</span>
+        </label>
+        <Form.input
+          field={@form[:client_secret]}
+          type="password"
+          autocomplete="off"
+          phx-debounce="300"
+          data-1p-ignore
+          required
+        />
+        <p class="mt-1 text-xs text-subtle">
+          Sophos shows the secret only once, when the credentials are created.
+        </p>
+        <div class="mt-2 rounded border border-border bg-raised px-3 py-2">
+          <p class="text-[10px] font-semibold tracking-widest uppercase text-subtle">
+            Required
+          </p>
+          <p class="mt-1 text-xs font-mono text-body">
+            GET {Sophos.APIClient.endpoints_path()}
           </p>
         </div>
       </div>
@@ -1316,13 +1463,11 @@ defmodule PortalWeb.Settings.DevicePosture do
         </label>
         <Form.input
           field={@form[:api_token]}
-          value={typed_api_token(@form)}
           type="password"
           autocomplete="off"
           phx-debounce="300"
           data-1p-ignore
-          placeholder={if @editing?, do: "Leave blank to keep the current token"}
-          required={not @editing?}
+          required
         />
         <p class="mt-1 text-xs text-subtle">
           Create the token in Iru under Settings > Access, then turn these endpoints on for it.
@@ -1371,7 +1516,7 @@ defmodule PortalWeb.Settings.DevicePosture do
         </div>
 
         <div
-          :if={@type in ~w[intune defender]}
+          :if={@type in ~w[intune defender sophos]}
           class="mt-4 pt-4 border-t border-border space-y-3"
         >
           <div class="flex justify-between items-center">
@@ -1459,6 +1604,9 @@ defmodule PortalWeb.Settings.DevicePosture do
       type == "sentinelone" ->
         "Check that the API token can view endpoints in the SentinelOne tenant."
 
+      type == "sophos" ->
+        "Check that the API credentials can read endpoints in the Sophos Central tenant."
+
       true ->
         "Check that the API key can read hosts in the Workshop tenant."
     end
@@ -1472,17 +1620,18 @@ defmodule PortalWeb.Settings.DevicePosture do
     end
   end
 
-  # The stored token never goes back to the browser, so the box starts empty on
-  # an edit. Leaving it that way submits an empty string, which cast/3 reads as
-  # no change and the stored token stays.
-  defp typed_api_token(form), do: get_change(form.source, :api_token) || ""
-  defp typed_api_key(form), do: get_change(form.source, :api_key) || ""
+  defp pending_delete?(%{id: id}, %{id: id, action: "delete"}), do: true
+  defp pending_delete?(_provider, _pending_confirm), do: false
+
+  defp pending_policy_count(%{policy_count: count}), do: count
+  defp pending_policy_count(_pending_confirm), do: 0
 
   defp provider_title("intune"), do: "Microsoft Intune"
   defp provider_title("iru"), do: "Iru (formerly Kandji)"
   defp provider_title("defender"), do: "Microsoft Defender for Endpoint"
   defp provider_title("santa"), do: "Santa (Workshop)"
   defp provider_title("sentinelone"), do: "SentinelOne"
+  defp provider_title("sophos"), do: "Sophos XDR"
 
   defp coming_soon_provider(type) do
     Enum.find(@coming_soon_providers, &(&1.type == type))
@@ -1504,6 +1653,7 @@ defmodule PortalWeb.Settings.DevicePosture do
   defp new_provider("defender"), do: %Defender.PostureProvider{}
   defp new_provider("santa"), do: %Santa.PostureProvider{}
   defp new_provider("sentinelone"), do: %SentinelOne.PostureProvider{}
+  defp new_provider("sophos"), do: %Sophos.PostureProvider{}
 
   defp iru_region_options, do: [{"United States", "us"}, {"European Union", "eu"}]
 
@@ -1515,34 +1665,33 @@ defmodule PortalWeb.Settings.DevicePosture do
   defp reset_verification_attrs("santa"), do: %{is_verified: false}
   defp reset_verification_attrs("sentinelone"), do: %{is_verified: false}
 
+  defp reset_verification_attrs("sophos"),
+    do: %{tenant_id: nil, data_region_url: nil, is_verified: false}
+
   # Admin consent, or a successful call against the tenant, is what proves the
   # provider works, so the form refuses to save until one succeeded. The sync
   # still needs to clear the flag when access is later revoked, so this stays
   # out of the base changeset.
   defp provider_changeset(provider, type, attrs) do
     provider
-    |> cast(
-      drop_blank_secret(attrs),
-      @form_fields[type] ++ @programmatic_fields[type] ++ ~w[is_disabled disabled_reason]a
-    )
+    |> cast(attrs, @form_fields[type] ++ @programmatic_fields[type] ++ ~w[is_disabled disabled_reason]a)
+    |> Form.keep_when_blank(@secret_fields)
     |> base_changeset(type)
     |> validate_required([:name])
     |> validate_length(:name, min: 1, max: 255)
     |> validate_acceptance(:is_verified)
+    |> reset_secret_for_new_host(type)
   end
 
-  # An untouched token box submits an empty string, and cast/3 reads that as
-  # "put the field back to its default", which would blank a working token.
-  # Dropping it means the stored one stays; a new provider still has none and
-  # still fails the required check.
-  defp drop_blank_secret(attrs) do
-    Enum.reduce(["api_token", "api_key"], attrs, fn field, attrs ->
-      if blank_secret?(attrs[field]), do: Map.delete(attrs, field), else: attrs
-    end)
-  end
+  # Verifying sends the secret to the host in the form. Iru's host is always
+  # under Iru's own domain and Sophos's is fixed.
+  defp reset_secret_for_new_host(changeset, "santa"),
+    do: Form.reset_on_change(changeset, :api_key, api_url: "workshop URL")
 
-  defp blank_secret?(value) when is_binary(value), do: String.trim(value) == ""
-  defp blank_secret?(_value), do: false
+  defp reset_secret_for_new_host(changeset, "sentinelone"),
+    do: Form.reset_on_change(changeset, :api_token, management_url: "management URL")
+
+  defp reset_secret_for_new_host(changeset, _type), do: changeset
 
   # Debounced inputs are not always included when a different input triggers
   # validation. Keep values already received from the browser until that input
@@ -1560,6 +1709,8 @@ defmodule PortalWeb.Settings.DevicePosture do
   defp base_changeset(changeset, "santa"), do: Santa.PostureProvider.changeset(changeset)
   defp base_changeset(changeset, "sentinelone"),
     do: SentinelOne.PostureProvider.changeset(changeset)
+
+  defp base_changeset(changeset, "sophos"), do: Sophos.PostureProvider.changeset(changeset)
 
   defp clear_verification_if_trigger_fields_changed(changeset, "iru") do
     if Enum.any?(@iru_verification_fields, &get_change(changeset, &1)) do
@@ -1579,6 +1730,14 @@ defmodule PortalWeb.Settings.DevicePosture do
 
   defp clear_verification_if_trigger_fields_changed(changeset, "sentinelone") do
     if Enum.any?(@sentinelone_verification_fields, &get_change(changeset, &1)) do
+      put_change(changeset, :is_verified, false)
+    else
+      changeset
+    end
+  end
+
+  defp clear_verification_if_trigger_fields_changed(changeset, "sophos") do
+    if Enum.any?(@sophos_verification_fields, &get_change(changeset, &1)) do
       put_change(changeset, :is_verified, false)
     else
       changeset
@@ -1697,6 +1856,12 @@ defmodule PortalWeb.Settings.DevicePosture do
     end)
   end
 
+  # The static render shows a skeleton instead, so the providers are only
+  # queried once, by the connected mount.
+  defp init_if_connected(socket) do
+    if connected?(socket), do: init(socket), else: assign(socket, providers: nil)
+  end
+
   defp init(socket) do
     subject = socket.assigns.subject
     intune_counts = Database.intune_device_counts(subject)
@@ -1704,10 +1869,12 @@ defmodule PortalWeb.Settings.DevicePosture do
     defender_counts = Database.defender_device_counts(subject)
     santa_counts = Database.santa_device_counts(subject)
     sentinelone_counts = Database.sentinelone_device_counts(subject)
+    sophos_counts = Database.sophos_device_counts(subject)
 
     by_provider =
       Enum.reduce(
-        intune_counts ++ iru_counts ++ defender_counts ++ santa_counts ++ sentinelone_counts,
+        intune_counts ++
+          iru_counts ++ defender_counts ++ santa_counts ++ sentinelone_counts ++ sophos_counts,
         %{},
         fn {id, _key, n}, acc -> Map.update(acc, id, n, &(&1 + n)) end
       )
@@ -1791,6 +1958,36 @@ defmodule PortalWeb.Settings.DevicePosture do
     end
   end
 
+  # Rules name a provider type, not a provider, so they only lose their data once
+  # no enabled provider of that type is left.
+  defp referencing_policy_count(id, socket) do
+    providers = socket.assigns.providers
+
+    with %{type: type} <- Enum.find(providers, &(&1.id == id)),
+         false <- Enum.any?(providers, &(&1.type == type and &1.id != id and not &1.is_disabled)) do
+      Database.count_policies_using_provider_type(type, socket.assigns.subject)
+    else
+      _other -> 0
+    end
+  end
+
+  defp delete_provider(provider, socket) do
+    case Database.delete_provider(provider, socket.assigns.subject) do
+      {:ok, _provider} ->
+        {:noreply,
+         socket
+         |> init()
+         |> put_flash(:success, "Posture provider deleted.")
+         |> push_patch(to: index_path(socket))}
+
+      {:error, :feature_disabled} ->
+        {:noreply, put_flash(socket, :error, @feature_disabled)}
+
+      {:error, _reason} ->
+        {:noreply, put_flash(socket, :error, "Could not delete the provider.")}
+    end
+  end
+
   defp toggle_provider(row, socket) do
     provider = Database.get_provider!(row.type, row.id, socket.assigns.subject)
     changeset = toggle_changeset(provider, not provider.is_disabled)
@@ -1866,12 +2063,14 @@ defmodule PortalWeb.Settings.DevicePosture do
   defp sync_worker("defender"), do: Defender.Sync
   defp sync_worker("santa"), do: Santa.Sync
   defp sync_worker("sentinelone"), do: SentinelOne.Sync
+  defp sync_worker("sophos"), do: Sophos.Sync
 
   defp provider_type_atom("intune"), do: :intune
   defp provider_type_atom("iru"), do: :iru
   defp provider_type_atom("defender"), do: :defender
   defp provider_type_atom("santa"), do: :santa
   defp provider_type_atom("sentinelone"), do: :sentinelone
+  defp provider_type_atom("sophos"), do: :sophos
 
   defp entra_verification_type("intune"), do: "intune_posture_provider"
   defp entra_verification_type("defender"), do: "defender_posture_provider"
@@ -1881,6 +2080,7 @@ defmodule PortalWeb.Settings.DevicePosture do
   defp verification_fields("defender"), do: [:tenant_id]
   defp verification_fields("santa"), do: @santa_verification_fields
   defp verification_fields("sentinelone"), do: @sentinelone_verification_fields
+  defp verification_fields("sophos"), do: @sophos_verification_fields
 
   # The worker resolves the provider by both ids, so the account has to ride
   # along with the row id rather than being trusted from the browser.
@@ -1935,15 +2135,36 @@ defmodule PortalWeb.Settings.DevicePosture do
   defp sentinelone_verification_error(_reason),
     do: "Could not reach the SentinelOne tenant. Check the Management URL."
 
+  defp sophos_verification_error(%Req.Response{status: status}) when status in [400, 401],
+    do: "Sophos rejected the client ID or secret. Check that they are correct and not expired."
+
+  defp sophos_verification_error(%Req.Response{status: 403}),
+    do: "The API credentials cannot read endpoints. Give them the Service Principal Read-Only role."
+
+  defp sophos_verification_error(%Req.Response{status: status}),
+    do: "Sophos returned HTTP #{status}. Please try again."
+
+  defp sophos_verification_error(:unsupported_credentials),
+    do: "These are partner or organization credentials. Create API credentials in the tenant."
+
+  defp sophos_verification_error({:invalid_response, _message, _body}),
+    do: "Sophos returned an unexpected response."
+
+  defp sophos_verification_error(_reason),
+    do: "Could not reach Sophos Central. Please try again."
+
   defp account_feature_enabled?(socket),
     do: Portal.Account.device_posture_enabled?(socket.assigns.subject.account)
 
   defp index_path(socket), do: ~p"/#{socket.assigns.account}/settings/device_posture"
 
+  defp stale_event?(event, %{form: nil}) when event in @form_events, do: true
+  defp stale_event?(_event, _assigns), do: false
+
   defmodule Database do
     import Ecto.Query
 
-    alias Portal.{Defender, PostureProvider, Intune, Iru, Santa, Safe, SentinelOne}
+    alias Portal.{Defender, PostureProvider, Intune, Iru, Santa, Safe, SentinelOne, Sophos}
 
     def list_providers(subject, device_counts) do
       intune =
@@ -1991,7 +2212,16 @@ defmodule PortalWeb.Settings.DevicePosture do
           row(provider, "sentinelone", name, provider.management_url, device_counts)
         end)
 
-      Enum.sort_by(intune ++ iru ++ defender ++ santa ++ sentinelone, &{
+      sophos =
+        Sophos.PostureProvider
+        |> with_name()
+        |> Safe.scoped(subject)
+        |> Safe.all()
+        |> Enum.map(fn {provider, name} ->
+          row(provider, "sophos", name, provider.tenant_id, device_counts)
+        end)
+
+      Enum.sort_by(intune ++ iru ++ defender ++ santa ++ sentinelone ++ sophos, &{
         String.downcase(&1.name),
         &1.type
       })
@@ -2064,6 +2294,16 @@ defmodule PortalWeb.Settings.DevicePosture do
       |> Safe.all()
     end
 
+    @doc "Counts synced Sophos endpoints by provider and overall health."
+    def sophos_device_counts(subject) do
+      from(d in Sophos.Device,
+        group_by: [d.posture_provider_id, d.health_overall],
+        select: {d.posture_provider_id, d.health_overall, count(d.sophos_id)}
+      )
+      |> Safe.scoped(subject)
+      |> Safe.all()
+    end
+
     def get_provider!(type, id, subject) do
       provider =
         from(p in schema(type), where: p.id == ^id, preload: [:posture_provider])
@@ -2085,6 +2325,19 @@ defmodule PortalWeb.Settings.DevicePosture do
       end
     end
 
+    def count_policies_using_provider_type(type, subject) do
+      from(p in Portal.Policy,
+        where:
+          fragment(
+            "jsonb_path_exists(?, '$.** \\? (@.field starts with $prefix)', jsonb_build_object('prefix', ?::text))",
+            p.postures,
+            ^"#{type}."
+          )
+      )
+      |> Safe.scoped(subject)
+      |> Safe.aggregate(:count)
+    end
+
     def delete_provider(provider, subject) do
       with :ok <- ensure_enabled(subject) do
         from(p in PostureProvider, where: p.id == ^provider.id)
@@ -2100,6 +2353,7 @@ defmodule PortalWeb.Settings.DevicePosture do
     defp schema("defender"), do: Defender.PostureProvider
     defp schema("santa"), do: Santa.PostureProvider
     defp schema("sentinelone"), do: SentinelOne.PostureProvider
+    defp schema("sophos"), do: Sophos.PostureProvider
 
     defp row(provider, type, name, identifier, device_counts) do
       %{

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-#MISE description="Replay corpus batches in persistent processes and produce its LLVM coverage profile"
+#MISE description="Replay a corpus with LLVM coverage and export lcov for Coveralls"
 #MISE raw=true
 #USAGE arg "<target>"
 set -euo pipefail
@@ -8,33 +8,24 @@ target="${usage_target:?}"
 # shellcheck source=../helpers.sh
 source ./helpers.sh
 
-shopt -s nullglob
-inputs=("corpus/$target"/*)
-if [ "${#inputs[@]}" -eq 0 ]; then
-    echo "Corpus is missing or empty; run unpack-corpus $target first" >&2
-    exit 1
-fi
-# Each worker processes a sizeable batch without forking once per input.
-workers="$((${#inputs[@]} / 100))"
-[ "$workers" -gt 0 ] || workers=1
-workers="${FUZZ_REPLAY_WORKERS-$workers}"
-[[ "$workers" =~ ^[1-9][0-9]*$ ]] || {
-    echo "FUZZ_REPLAY_WORKERS must be a positive integer" >&2
-    exit 1
-}
-[ "$workers" -le "$(nproc)" ] || workers="$(nproc)"
-[ "$workers" -le "${#inputs[@]}" ] || workers="${#inputs[@]}"
-
+binary="$fuzz_target_dir/fuzz-coverage/x86_64-unknown-linux-gnu/release/fuzz"
+llvm_bin="$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin"
 RUSTFLAGS="${RUSTFLAGS:-} --cfg no_fuzzing -C instrument-coverage -C debuginfo=line-tables-only" \
     cargo build --locked --release -p fuzz --bin fuzz \
     --target x86_64-unknown-linux-gnu --target-dir "$fuzz_target_dir/fuzz-coverage"
+
 mkdir -p "coverage/$target"
 temporary="$(mktemp -d "coverage/$target/.profiles.XXXXXX")"
 trap 'rm -rf "$temporary"' EXIT
-batch_size="$(((${#inputs[@]} + workers - 1) / workers))"
-printf '%s\0' "${inputs[@]}" |
+# The replay is single-threaded, so split the corpus into one batch per core.
+# Inputs are named by their hash, so each batch gets a random mix of slow and fast ones.
+inputs="$(find "corpus/$target" -type f | wc -l)"
+cores="$(nproc)"
+find "corpus/$target" -type f -print0 |
     LLVM_PROFILE_FILE="$temporary/%p-%m.profraw" \
-        xargs -0 -P "$workers" -n "$batch_size" "$coverage_binary" "$target" --replay
-"$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-profdata" \
-    merge -sparse "$temporary"/*.profraw -o "$temporary/coverage.profdata"
-mv "$temporary/coverage.profdata" "coverage/$target/coverage.profdata"
+        xargs -0 -n "$(((inputs + cores - 1) / cores))" -P "$cores" "$binary" "$target" --replay
+"$llvm_bin/llvm-profdata" merge -sparse "$temporary"/*.profraw -o "$temporary/coverage.profdata"
+
+# Dependencies and generated code are not ours to cover.
+"$llvm_bin/llvm-cov" export -format=lcov -instr-profile="$temporary/coverage.profdata" \
+    -ignore-filename-regex='/(\.cargo|rustc|target)/' "$binary" >"coverage/$target/lcov.info"

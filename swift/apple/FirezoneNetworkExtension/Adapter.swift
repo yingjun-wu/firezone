@@ -179,7 +179,6 @@ actor Adapter {
 
   /// Keep track of resources for UI
   private var resources: [Resource]?  // swiftlint:disable:this discouraged_optional_collection
-  private var connectedDevices: [ConnectedDevice] = []
 
   /// The account and actor the portal named in `init`, reported up to the app process.
   private var accountSlug: String?
@@ -194,6 +193,7 @@ actor Adapter {
   private let token: Token
   private let deviceId: String
   private let logFilter: String
+  private var additionalHostCandidates: [String]
   /// Persistent keychain reference to the client identity MDM put on the VPN profile.
   private let identityReference: Data?
 
@@ -203,6 +203,7 @@ actor Adapter {
     deviceId: String,
     logFilter: String,
     internetResourceEnabled: Bool,
+    additionalHostCandidates: [String],
     identityReference: Data?,
     providerCommandSender: Sender<ProviderCommand>
   ) {
@@ -211,6 +212,7 @@ actor Adapter {
     self.deviceId = deviceId
     self.logFilter = logFilter
     self.internetResourceEnabled = internetResourceEnabled
+    self.additionalHostCandidates = additionalHostCandidates
     self.identityReference = identityReference
     self.providerCommandSender = providerCommandSender
     self.pendingUnreachableResources = []
@@ -271,6 +273,7 @@ actor Adapter {
         deviceName: deviceName,
         deviceInfo: deviceInfo,
         isInternetResourceActive: internetResourceEnabled,
+        additionalHostCandidates: additionalHostCandidates,
         tlsIdentity: tlsIdentity
       )
       events = connection.events
@@ -393,7 +396,6 @@ actor Adapter {
     do {
       let stateChange = try ConnlibState.makeIfChanged(
         resources: self.resources?.map { self.convertResource($0) },
-        connectedDevices: self.connectedDevices.map { FirezoneKit.ConnectedDevice($0) },
         isLogStreamingActive: Log.isStreamingActive,
         accountSlug: self.accountSlug,
         actorName: self.actorName,
@@ -445,6 +447,16 @@ actor Adapter {
     }
 
     sendCommand(.setInternetResourceState(enabled))
+  }
+
+  func setAdditionalHostCandidates(_ ips: [String]) async {
+    additionalHostCandidates = ips
+
+    sendCommand(.setAdditionalHostCandidates(ips))
+  }
+
+  func setForceRelayedConnections(_ enabled: Bool) {
+    sendCommand(.setForceRelayedConnections(enabled))
   }
 
   // MARK: - Network settings
@@ -543,12 +555,11 @@ actor Adapter {
         accountSlug: accountSlug
       )
 
-    case .resourcesUpdated(let resourceList, let connectedDeviceList):
+    case .resourcesUpdated(let resourceList):
       Log.log("Received ResourcesUpdated event with \(resourceList.count) resources")
 
       // Store resource list (actor-isolated, no dispatch needed)
       resources = resourceList
-      connectedDevices = connectedDeviceList
 
       // Update DNS resource addresses to trigger network settings apply when they change
       // This flushes the DNS cache so new DNS resources are immediately resolvable
@@ -575,13 +586,8 @@ actor Adapter {
       // iOS shows the notification from the tunnel process because the UI
       // process isn't guaranteed to be alive; macOS handles it from the UI.
       #if os(iOS)
-        // Only a session ended by an unusable token can be restored by signing in again.
-        // Offering it for anything else sends the user somewhere that cannot help them.
-        if requiresSignIn {
-          SessionNotification.showDisconnectedNotificationiOS(userMessage)
-        } else {
-          SessionNotification.showDisconnectedNotificationWithoutSignIniOS(userMessage)
-        }
+        SessionNotification.showDisconnectedNotification(
+          userMessage, requiresSignIn: requiresSignIn)
       #endif
 
       let sendableError = SendableError(userMessage, requiresSignIn: requiresSignIn)
@@ -753,6 +759,11 @@ actor Adapter {
       FirezoneKit.Resource(
         id: resource.id, name: resource.name, address: nil, addressDescription: nil,
         status: .init(resource.status), sites: resource.sites.map { .init($0) }, type: .internet)
+    case .devicePool(let resource):
+      FirezoneKit.Resource(
+        id: resource.id, name: resource.name, address: nil, addressDescription: nil,
+        status: .unknown, sites: [], type: .devicePool,
+        devices: resource.devices.map { .init($0) })
     }
   }
 }
@@ -770,9 +781,9 @@ extension FirezoneKit.ConnectedDevice {
     self.init(
       id: device.id,
       name: device.name,
+      slug: device.slug,
       tunIPv4: device.tunIpv4,
-      tunIPv6: device.tunIpv6,
-      pools: device.pools
+      tunIPv6: device.tunIpv6
     )
   }
 }

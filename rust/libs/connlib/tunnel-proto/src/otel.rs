@@ -1,14 +1,6 @@
 pub mod attr {
     pub use otel_attributes::*;
 
-    use opentelemetry::KeyValue;
-
-    pub fn network_protocol_name(payload: &[u8]) -> KeyValue {
-        const KEY: &str = "network.protocol.name";
-
-        KeyValue::new(KEY, crate::packet_kind::classify(payload))
-    }
-
     /// The transport a DNS query was received / forwarded on.
     pub fn network_transport(transport: crate::dns::Transport) -> KeyValue {
         const KEY: &str = "network.transport";

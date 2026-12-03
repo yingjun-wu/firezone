@@ -1,8 +1,7 @@
 //! Log cleanup utilities for enforcing size caps on log directories.
 
-use anyhow::Context;
+use anyhow::{Context, Result};
 use std::collections::BTreeMap;
-use std::convert::Infallible;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -29,7 +28,7 @@ const MIN_CLEANUP_INTERVAL: Duration = Duration::from_secs(30);
 #[must_use = "Dropping this handle immediately stops the cleanup thread -- store it in a variable to keep cleanup running"]
 pub struct CleanupHandle {
     // Channel used for drop-based shutdown only, no messages are ever sent.
-    _stop_tx: mpsc::Sender<Infallible>,
+    _stop_tx: mpsc::Sender<!>,
 }
 
 /// Start a background thread that periodically enforces log size cap.
@@ -39,7 +38,7 @@ pub fn start_log_cleanup_thread(
     log_dirs: Vec<PathBuf>,
     max_size_mb: u32,
     interval: Duration,
-) -> anyhow::Result<CleanupHandle> {
+) -> Result<CleanupHandle> {
     // Prevent excessively frequent cleanup that could cause performance issues
     let interval = if interval < MIN_CLEANUP_INTERVAL {
         tracing::info!(
@@ -50,10 +49,10 @@ pub fn start_log_cleanup_thread(
     } else {
         interval
     };
-    let (stop_tx, stop_rx) = mpsc::channel::<Infallible>();
+    let (stop_tx, stop_rx) = mpsc::channel::<!>();
 
     let result = thread::Builder::new()
-        .name("log-cleanup".into())
+        .name("fz-log-cleanup".into())
         .spawn(move || {
             let dirs: Vec<&Path> = log_dirs.iter().map(|p| p.as_path()).collect();
             loop {
@@ -396,7 +395,7 @@ mod tests {
         file.write_all(&vec![b'x'; size_bytes]).unwrap();
         if let Some(age) = age {
             let old_time = SystemTime::now() - age;
-            filetime::set_file_mtime(&path, filetime::FileTime::from_system_time(old_time))
+            file.set_times(fs::FileTimes::new().set_modified(old_time))
                 .unwrap();
         }
         path

@@ -15,11 +15,14 @@
 //! direction identically.
 //!
 //! Processing a packet begins with [`Tracker::begin_tun_packet`] /
-//! [`Tracker::begin_network_packet`], which stores a [`FlowData`] in a
-//! thread-local that the call sites processing the packet fill in via the
-//! `record_*` functions. Dropping the returned [`CurrentFlowGuard`] inserts
+//! [`Tracker::begin_network_packet`], which marks the thread-local [`FlowData`]
+//! as gathering a packet that the call sites processing it fill in via the
+//! `record_*` functions. [`CurrentFlowGuard::count_packet`] counts further packets of the
+//! same flow. Dropping the returned [`CurrentFlowGuard`] inserts
 //! the gathered data on every exit path; incomplete data (e.g. because packet
 //! processing bailed early or the packet was internal traffic) is discarded.
+//! A guard that has to outlive its borrow of the tracker is
+//! [detached](CurrentFlowGuard::detach) and inserted with [`Tracker::insert_detached`].
 
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
@@ -28,14 +31,15 @@ use std::{
     collections::{HashMap, hash_map},
     fmt::Debug,
     hash::Hash,
+    mem,
     net::{IpAddr, SocketAddr},
-    time::{Duration, Instant},
 };
 
-use chrono::{DateTime, TimeDelta, Utc};
 use connlib_model::{ClientId, ClientOrGatewayId, ResourceId};
 use dns_types::DomainName;
-use ip_packet::{IcmpError, IpPacket, Protocol, UnsupportedProtocol};
+use fast_random_state::FastRandomState;
+use ip_packet::{IcmpError, IpPacket, Protocol, TcpFlags, UnsupportedProtocol};
+use jiff::{SignedDuration, Timestamp};
 use smallvec::{SmallVec, smallvec};
 
 mod token;
@@ -43,7 +47,7 @@ mod token;
 pub use token::{IngestToken, IngestTokenClaims, IngestTokenRole, TEST_INGEST_TOKEN};
 
 /// A flow is closed if no packet is seen for this long.
-const FLOW_TIMEOUT: TimeDelta = TimeDelta::minutes(2);
+const FLOW_TIMEOUT: SignedDuration = SignedDuration::from_mins(2);
 
 /// A flow records at most this many outer (transport) tuples.
 ///
@@ -55,7 +59,7 @@ const MAX_CONTEXTS_PER_FLOW: usize = 16;
 
 thread_local! {
     /// The [`FlowData`] for the packet currently being processed on this thread.
-    static CURRENT_FLOW: RefCell<Option<FlowData>> = const { RefCell::new(None) };
+    static CURRENT_FLOW: RefCell<FlowData> = const { RefCell::new(FlowData::EMPTY) };
 }
 
 /// Identifies which authorization a flow belongs to on one device.
@@ -89,18 +93,16 @@ impl Scope for (ClientId, ResourceId) {
 /// identifies a flow (see the module docs).
 #[derive(Debug)]
 pub struct Tracker<S> {
-    active_tcp_flows: HashMap<TcpFlowKey<S>, TcpFlowValue>,
-    active_udp_flows: HashMap<UdpFlowKey<S>, UdpFlowValue>,
+    active_tcp_flows: HashMap<TcpFlowKey<S>, TcpFlowValue, FastRandomState>,
+    active_udp_flows: HashMap<UdpFlowKey<S>, UdpFlowValue, FastRandomState>,
 
     enabled: bool,
-    created_at: Instant,
-    created_at_utc: DateTime<Utc>,
 }
 
 /// One packet in the initiator-to-responder direction.
 ///
 /// Recording this creates, updates or splits a flow.
-struct TxPacket<S> {
+struct TxPacket<'a, S> {
     scope: S,
     /// The outer (transport) 4-tuple this packet was tunneled over.
     context: FlowContext,
@@ -112,8 +114,11 @@ struct TxPacket<S> {
     tcp_ack: bool,
     tcp_fin: bool,
     tcp_rst: bool,
+    /// The first packet's payload length.
     payload_len: usize,
-    ingest_token: IngestToken,
+    packets: u64,
+    bytes: u64,
+    ingest_token: &'a IngestToken,
     domain: Option<DomainName>,
 }
 
@@ -129,26 +134,22 @@ struct RxPacket<S> {
     dst_proto: Protocol,
     tcp_fin: bool,
     tcp_rst: bool,
-    payload_len: usize,
+    packets: u64,
+    bytes: u64,
+}
+
+impl<S> Default for Tracker<S> {
+    /// Creates a new tracker; it starts disabled.
+    fn default() -> Self {
+        Self {
+            active_tcp_flows: HashMap::default(),
+            active_udp_flows: HashMap::default(),
+            enabled: false,
+        }
+    }
 }
 
 impl<S> Tracker<S> {
-    /// Creates a new tracker; it starts disabled.
-    pub fn new(now: Instant, unix_ts: Duration) -> Self {
-        let created_at_utc = i64::try_from(unix_ts.as_secs())
-            .ok()
-            .and_then(|secs| DateTime::from_timestamp(secs, unix_ts.subsec_nanos()))
-            .unwrap_or(DateTime::UNIX_EPOCH);
-
-        Self {
-            active_tcp_flows: Default::default(),
-            active_udp_flows: Default::default(),
-            enabled: false,
-            created_at: now,
-            created_at_utc,
-        }
-    }
-
     /// Enables or disables flow tracking at runtime.
     ///
     /// When disabled, no flow data is gathered and no records are emitted.
@@ -168,16 +169,16 @@ where
     /// Begins gathering flow data for one packet read from the TUN device.
     ///
     /// Dropping the returned guard inserts the gathered flow data.
-    pub fn begin_tun_packet(&mut self, packet: &IpPacket, now: Instant) -> CurrentFlowGuard<'_, S> {
+    pub fn begin_tun_packet(
+        &mut self,
+        packet: &IpPacket,
+        now: Timestamp,
+    ) -> CurrentFlowGuard<'_, S> {
         if self.enabled {
-            set_current_flow(FlowData::new(
-                Entry::Tun,
-                Some(InnerFlow::from(packet)),
-                self.now_utc(now),
-            ));
+            set_current_flow(Entry::Tun, Some(InnerFlow::from(packet)), now);
         }
 
-        CurrentFlowGuard { tracker: self, now }
+        CurrentFlowGuard { tracker: self }
     }
 
     /// Begins gathering flow data for one packet received on the network interface.
@@ -187,23 +188,33 @@ where
         &mut self,
         local: SocketAddr,
         remote: SocketAddr,
-        now: Instant,
+        now: Timestamp,
     ) -> CurrentFlowGuard<'_, S> {
         if self.enabled {
-            set_current_flow(FlowData::new(
-                Entry::Network { local, remote },
-                None,
-                self.now_utc(now),
-            ));
+            set_current_flow(Entry::Network { local, remote }, None, now);
         }
 
-        CurrentFlowGuard { tracker: self, now }
+        CurrentFlowGuard { tracker: self }
     }
 
-    fn insert_flow(&mut self, data: FlowData, now: Instant) {
+    /// Inserts the flow data of a [detached](CurrentFlowGuard::detach) guard.
+    pub fn insert_detached(&mut self, mut flow: DetachedFlow) {
+        self.finish_flow(&mut flow.data);
+    }
+
+    /// Inserts the gathered flow data.
+    fn finish_flow(&mut self, data: &mut FlowData) {
+        let Some(packet) = data.packet else {
+            return;
+        };
+
+        self.insert_flow(data, packet.now);
+        data.clear();
+    }
+
+    fn insert_flow(&mut self, data: &mut FlowData, now: Timestamp) {
         let FlowData {
-            entry,
-            now_utc,
+            packet: Some(CurrentPacket { entry, now: _ }),
             inner:
                 Some(InnerFlow {
                     src_ip,
@@ -215,14 +226,16 @@ where
                     tcp_fin,
                     tcp_rst,
                     payload_len,
+                    packets,
+                    bytes,
                 }),
             outer_tx,
             peer: Some((peer, role)),
             resource,
-            ingest_token,
-            domain,
+            ref ingest_token,
+            ref mut domain,
             icmp_error: _, // TODO: What to do with ICMP errors?
-        } = data
+        } = *data
         else {
             tracing::trace!(?data, "Cannot create flow with missing data");
 
@@ -269,8 +282,10 @@ where
                         tcp_fin,
                         tcp_rst,
                         payload_len,
+                        packets,
+                        bytes,
                         ingest_token,
-                        domain,
+                        domain: domain.take(),
                     },
                     now,
                 );
@@ -289,7 +304,7 @@ where
                 self.record_tx(
                     TxPacket {
                         scope,
-                        context: FlowContext::new(remote, local, now_utc),
+                        context: FlowContext::new(remote, local, now),
                         src_ip,
                         dst_ip,
                         src_proto,
@@ -299,8 +314,10 @@ where
                         tcp_fin,
                         tcp_rst,
                         payload_len,
+                        packets,
+                        bytes,
                         ingest_token,
-                        domain,
+                        domain: domain.take(),
                     },
                     now,
                 );
@@ -323,7 +340,8 @@ where
                         dst_proto,
                         tcp_fin,
                         tcp_rst,
-                        payload_len,
+                        packets,
+                        bytes,
                     },
                     now,
                 );
@@ -339,7 +357,8 @@ where
                         dst_proto,
                         tcp_fin,
                         tcp_rst,
-                        payload_len,
+                        packets,
+                        bytes,
                     },
                     now,
                 );
@@ -348,36 +367,32 @@ where
     }
 
     /// Pushes a close record for every currently-active flow, e.g. on shutdown.
-    pub fn close_all(&mut self, now: Instant) {
-        let now_utc = self.now_utc(now);
-
+    pub fn close_all(&mut self, now: Timestamp) {
         for (key, value) in self.active_tcp_flows.drain() {
-            emit(&Record::tcp_close(key, value, now_utc));
+            emit(&Record::tcp_close(key, value, now));
         }
         for (key, value) in self.active_udp_flows.drain() {
-            emit(&Record::udp_close(key, value, now_utc));
+            emit(&Record::udp_close(key, value, now));
         }
     }
 
-    pub fn handle_timeout(&mut self, now: Instant) {
-        let now_utc = self.now_utc(now);
-
+    pub fn handle_timeout(&mut self, now: Timestamp) {
         for (key, value) in self
             .active_tcp_flows
-            .extract_if(|_, value| now_utc.signed_duration_since(value.last_packet) > FLOW_TIMEOUT)
+            .extract_if(|_, value| now.duration_since(value.last_packet) > FLOW_TIMEOUT)
         {
             tracing::debug!(?key, "Terminating TCP flow; timeout");
 
-            emit(&Record::tcp_close(key, value, now_utc));
+            emit(&Record::tcp_close(key, value, now));
         }
 
         for (key, value) in self
             .active_udp_flows
-            .extract_if(|_, value| now_utc.signed_duration_since(value.last_packet) > FLOW_TIMEOUT)
+            .extract_if(|_, value| now.duration_since(value.last_packet) > FLOW_TIMEOUT)
         {
             tracing::debug!(?key, "Terminating UDP flow; timeout");
 
-            emit(&Record::udp_close(key, value, now_utc));
+            emit(&Record::udp_close(key, value, now));
         }
 
         for (key, value) in self
@@ -393,10 +408,9 @@ where
     }
 
     /// Records a packet in the initiator-to-responder direction (see module docs).
-    fn record_tx(&mut self, tx: TxPacket<S>, now: Instant) {
+    fn record_tx(&mut self, tx: TxPacket<'_, S>, now: Timestamp) {
         debug_assert!(self.enabled, "flow data is only gathered while enabled");
 
-        let now_utc = self.now_utc(now);
         let TxPacket {
             scope,
             context,
@@ -409,6 +423,8 @@ where
             tcp_fin,
             tcp_rst,
             payload_len,
+            packets,
+            bytes,
             ingest_token,
             domain,
         } = tx;
@@ -433,22 +449,24 @@ where
                         // A bare ACK cannot start a connection; it is the tail
                         // of a flow that was already closed, e.g. the final ACK
                         // of a FIN handshake arriving after the close sweep.
-                        if tcp_ack && !tcp_syn && payload_len == 0 {
+                        let bare_ack = tcp_ack && !tcp_syn && payload_len == 0;
+                        let packets = packets - u64::from(bare_ack);
+                        if packets == 0 {
                             return;
                         }
 
                         tracing::debug!(key = ?vacant.key(), ?context, syn = %tcp_syn, "Creating new TCP flow");
 
                         let value = TcpFlowValue {
-                            start: now_utc,
-                            last_packet: now_utc,
-                            stats: FlowStats::default().with_tx(payload_len as u64),
+                            start: now,
+                            last_packet: now,
+                            stats: FlowStats::default().with_tx(packets, bytes),
                             contexts: smallvec![context],
                             fin_tx: false,
                             fin_rx: false,
-                            non_syn_tx: !tcp_syn,
+                            non_syn_tx: !tcp_syn || packets > 1,
                             domain,
-                            ingest_token,
+                            ingest_token: ingest_token.clone(),
                         };
 
                         emit(&Record::tcp_open(&key, &value));
@@ -465,18 +483,18 @@ where
 
                         tracing::debug!(?key, "Splitting existing TCP flow; context cap reached");
 
-                        emit(&Record::tcp_close(key, value, now_utc));
+                        emit(&Record::tcp_close(key, value, now));
 
                         let value = TcpFlowValue {
-                            start: now_utc,
-                            last_packet: now_utc,
-                            stats: FlowStats::default().with_tx(payload_len as u64),
+                            start: now,
+                            last_packet: now,
+                            stats: FlowStats::default().with_tx(packets, bytes),
                             contexts: smallvec![context],
                             fin_tx: false,
                             fin_rx: false,
-                            non_syn_tx: !tcp_syn,
+                            non_syn_tx: !tcp_syn || packets > 1,
                             domain,
-                            ingest_token,
+                            ingest_token: ingest_token.clone(),
                         };
 
                         emit(&Record::tcp_open(&key, &value));
@@ -494,18 +512,18 @@ where
 
                         tracing::debug!(?key, "Splitting existing TCP flow; new TCP SYN");
 
-                        emit(&Record::tcp_close(key, value, now_utc));
+                        emit(&Record::tcp_close(key, value, now));
 
                         let value = TcpFlowValue {
-                            start: now_utc,
-                            last_packet: now_utc,
-                            stats: FlowStats::default().with_tx(payload_len as u64),
+                            start: now,
+                            last_packet: now,
+                            stats: FlowStats::default().with_tx(packets, bytes),
                             contexts: smallvec![context],
                             fin_tx: false,
                             fin_rx: false,
-                            non_syn_tx: !tcp_syn,
+                            non_syn_tx: !tcp_syn || packets > 1,
                             domain,
-                            ingest_token,
+                            ingest_token: ingest_token.clone(),
                         };
 
                         emit(&Record::tcp_open(&key, &value));
@@ -517,12 +535,12 @@ where
                         let value = occupied.get_mut();
 
                         push_context(&key, &mut value.contexts, context);
-                        value.stats.inc_tx(payload_len as u64);
-                        value.last_packet = now_utc;
+                        value.stats.inc_tx(packets, bytes);
+                        value.last_packet = now;
                         if tcp_fin {
                             value.fin_tx = true;
                         }
-                        if !tcp_syn {
+                        if !tcp_syn || packets > 1 {
                             value.non_syn_tx = true;
                         }
 
@@ -531,7 +549,7 @@ where
 
                             tracing::debug!(?key, "TCP flow completed on outbound RST");
 
-                            emit(&Record::tcp_close(key, value, now_utc));
+                            emit(&Record::tcp_close(key, value, now));
                         }
                     }
                 };
@@ -550,12 +568,12 @@ where
                         tracing::debug!(key = ?vacant.key(), "Creating new UDP flow");
 
                         let value = UdpFlowValue {
-                            start: now_utc,
-                            last_packet: now_utc,
-                            stats: FlowStats::default().with_tx(payload_len as u64),
+                            start: now,
+                            last_packet: now,
+                            stats: FlowStats::default().with_tx(packets, bytes),
                             contexts: smallvec![context],
                             domain,
-                            ingest_token,
+                            ingest_token: ingest_token.clone(),
                         };
 
                         emit(&Record::udp_open(&key, &value));
@@ -572,15 +590,15 @@ where
 
                         tracing::debug!(?key, "Splitting existing UDP flow; context cap reached");
 
-                        emit(&Record::udp_close(key, value, now_utc));
+                        emit(&Record::udp_close(key, value, now));
 
                         let value = UdpFlowValue {
-                            start: now_utc,
-                            last_packet: now_utc,
-                            stats: FlowStats::default().with_tx(payload_len as u64),
+                            start: now,
+                            last_packet: now,
+                            stats: FlowStats::default().with_tx(packets, bytes),
                             contexts: smallvec![context],
                             domain,
-                            ingest_token,
+                            ingest_token: ingest_token.clone(),
                         };
 
                         emit(&Record::udp_open(&key, &value));
@@ -592,8 +610,8 @@ where
                         let value = occupied.get_mut();
 
                         push_context(&key, &mut value.contexts, context);
-                        value.stats.inc_tx(payload_len as u64);
-                        value.last_packet = now_utc;
+                        value.stats.inc_tx(packets, bytes);
+                        value.last_packet = now;
                     }
                 };
             }
@@ -605,10 +623,9 @@ where
     }
 
     /// Records a packet in the responder-to-initiator direction (see module docs).
-    fn record_rx(&mut self, rx: RxPacket<S>, now: Instant) {
+    fn record_rx(&mut self, rx: RxPacket<S>, now: Timestamp) {
         debug_assert!(self.enabled, "flow data is only gathered while enabled");
 
-        let now_utc = self.now_utc(now);
         let RxPacket {
             scope,
             src_ip,
@@ -617,7 +634,8 @@ where
             dst_proto,
             tcp_fin,
             tcp_rst,
-            payload_len,
+            packets,
+            bytes,
         } = rx;
 
         match (src_proto, dst_proto) {
@@ -638,8 +656,8 @@ where
                     }
                     hash_map::Entry::Occupied(mut occupied) => {
                         let value = occupied.get_mut();
-                        value.stats.inc_rx(payload_len as u64);
-                        value.last_packet = now_utc;
+                        value.stats.inc_rx(packets, bytes);
+                        value.last_packet = now;
 
                         if tcp_fin {
                             value.fin_rx = true;
@@ -650,7 +668,7 @@ where
 
                             tracing::debug!(?key, "TCP flow completed on inbound RST");
 
-                            emit(&Record::tcp_close(key, value, now_utc));
+                            emit(&Record::tcp_close(key, value, now));
                         }
                     }
                 };
@@ -670,8 +688,8 @@ where
                     }
                     hash_map::Entry::Occupied(mut occupied) => {
                         let value = occupied.get_mut();
-                        value.stats.inc_rx(payload_len as u64);
-                        value.last_packet = now_utc;
+                        value.stats.inc_rx(packets, bytes);
+                        value.last_packet = now;
                     }
                 };
             }
@@ -680,10 +698,6 @@ where
                 tracing::trace!("src and dst protocol must be the same");
             }
         }
-    }
-
-    fn now_utc(&self, now: Instant) -> DateTime<Utc> {
-        self.created_at_utc + now.duration_since(self.created_at)
     }
 }
 
@@ -694,16 +708,46 @@ where
 #[must_use]
 pub struct CurrentFlowGuard<'a, S: Scope> {
     tracker: &'a mut Tracker<S>,
-    now: Instant,
+}
+
+impl<S: Scope> CurrentFlowGuard<'_, S> {
+    /// Counts `packet` towards the current packet's flow.
+    ///
+    /// A packet that opens, closes or resets a TCP connection changes the flow, so it must
+    /// begin a guard of its own.
+    pub fn count_packet(&mut self, packet: &IpPacket) {
+        CURRENT_FLOW.with_borrow_mut(|data| data.count_packet(packet));
+    }
+
+    /// Drops the gathered flow data, so nothing is inserted.
+    pub fn discard(&mut self) {
+        CURRENT_FLOW.with_borrow_mut(FlowData::clear);
+    }
+
+    /// Releases the tracker; the flow data is inserted with [`Tracker::insert_detached`].
+    pub fn detach(self) -> DetachedFlow {
+        DetachedFlow {
+            data: CURRENT_FLOW.with_borrow_mut(|data| mem::replace(data, FlowData::EMPTY)),
+        }
+    }
 }
 
 impl<S: Scope> Drop for CurrentFlowGuard<'_, S> {
     fn drop(&mut self) {
-        let Some(data) = CURRENT_FLOW.take() else {
-            return;
-        };
+        CURRENT_FLOW.with_borrow_mut(|data| self.tracker.finish_flow(data));
+    }
+}
 
-        self.tracker.insert_flow(data, self.now);
+/// Flow data gathered by a [`CurrentFlowGuard`] that no longer borrows the tracker.
+#[must_use = "the flow data is only recorded once it is inserted into the tracker"]
+pub struct DetachedFlow {
+    data: FlowData,
+}
+
+impl DetachedFlow {
+    /// Counts `packet` towards the flow, see [`CurrentFlowGuard::count_packet`].
+    pub fn count_packet(&mut self, packet: &IpPacket) {
+        self.data.count_packet(packet);
     }
 }
 
@@ -728,14 +772,20 @@ enum Entry {
     },
 }
 
+/// How and when the packet currently being processed entered this device.
+#[derive(Debug, Clone, Copy)]
+struct CurrentPacket {
+    entry: Entry,
+    now: Timestamp,
+}
+
 /// The facts gathered about one packet while it is being processed.
 ///
 /// Which of these can be filled in depends on the entry point and this device's
 /// role; [`Tracker::insert_flow`] interprets them (see the module docs).
 struct FlowData {
-    entry: Entry,
-    /// The tracker's UTC clock reading for this packet.
-    now_utc: DateTime<Utc>,
+    /// The packet being gathered; `None` while no packet is being processed.
+    packet: Option<CurrentPacket>,
     /// The inner (application) packet's flow fields.
     inner: Option<InnerFlow>,
     /// The outer (transport) 4-tuple a TUN-entry packet was encapsulated to,
@@ -756,8 +806,7 @@ struct FlowData {
 impl Debug for FlowData {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FlowData")
-            .field("entry", &self.entry)
-            .field("now_utc", &self.now_utc)
+            .field("packet", &self.packet)
             .field("inner", &self.inner)
             .field("outer_tx", &self.outer_tx)
             .field("peer", &self.peer)
@@ -773,35 +822,65 @@ impl Debug for FlowData {
 }
 
 impl FlowData {
-    fn new(entry: Entry, inner: Option<InnerFlow>, now_utc: DateTime<Utc>) -> Self {
-        Self {
-            entry,
-            now_utc,
-            inner,
-            outer_tx: None,
-            peer: None,
-            resource: None,
-            ingest_token: None,
-            domain: None,
-            icmp_error: None,
-        }
+    const EMPTY: Self = Self {
+        packet: None,
+        inner: None,
+        outer_tx: None,
+        peer: None,
+        resource: None,
+        ingest_token: None,
+        domain: None,
+        icmp_error: None,
+    };
+
+    /// Counts `packet` towards the flow of the first packet.
+    fn count_packet(&mut self, packet: &IpPacket) {
+        let Some(inner) = self.inner.as_mut() else {
+            return;
+        };
+
+        debug_assert!(
+            !packet
+                .tcp_flags()
+                .unwrap_or_default()
+                .intersects(TcpFlags::SYN | TcpFlags::FIN | TcpFlags::RST),
+            "a packet that changes the TCP state is gathered on its own"
+        );
+        debug_assert!(
+            inner.src_ip == packet.source()
+                && inner.dst_ip == packet.destination()
+                && inner.src_proto.as_ref().ok() == packet.source_protocol().ok().as_ref()
+                && inner.dst_proto.as_ref().ok() == packet.destination_protocol().ok().as_ref(),
+            "only packets of the first packet's flow are counted towards it"
+        );
+
+        inner.packets += 1;
+        inner.bytes += packet.layer4_payload_len() as u64;
+    }
+
+    /// Releases the current packet and drops everything gathered about it.
+    fn clear(&mut self) {
+        *self = Self::EMPTY;
     }
 }
 
-fn set_current_flow(data: FlowData) {
-    let current = CURRENT_FLOW.replace(Some(data));
+fn set_current_flow(entry: Entry, inner: Option<InnerFlow>, now: Timestamp) {
+    CURRENT_FLOW.with_borrow_mut(|data| {
+        debug_assert!(
+            data.packet.is_none(),
+            "at most 1 flow should be active at any time"
+        );
 
-    debug_assert!(
-        current.is_none(),
-        "at most 1 flow should be active at any time"
-    );
+        data.packet = Some(CurrentPacket { entry, now });
+        data.inner = inner;
+    });
 }
 
 fn update_current_flow(f: impl FnOnce(&mut FlowData)) {
-    CURRENT_FLOW.with_borrow_mut(|c| {
-        let Some(data) = c else {
+    CURRENT_FLOW.with_borrow_mut(|data| {
+        if data.packet.is_none() {
             return;
-        };
+        }
 
         f(data);
     });
@@ -825,9 +904,9 @@ pub fn record_resource(resource: ResourceId) {
 }
 
 /// Records the ingest token attributing the current packet's flow.
-pub fn record_ingest_token(token: Option<IngestToken>) {
+pub fn record_ingest_token(token: Option<&IngestToken>) {
     update_current_flow(|data| {
-        data.ingest_token = token;
+        data.ingest_token = token.cloned();
     });
 }
 
@@ -845,15 +924,16 @@ pub fn record_decrypted_packet(packet: &IpPacket) {
     });
 }
 
-/// Records the current packet's fields again after NAT rewrote it.
-pub fn record_translated_packet(packet: &IpPacket) {
+/// Records that NAT rewrote the current packet's destination to `dst` and its
+/// source protocol to `src_proto`.
+pub fn record_translated_destination(src_proto: Protocol, dst: IpAddr) {
     update_current_flow(|data| {
         let Some(inner) = data.inner.as_mut() else {
             return;
         };
 
-        inner.dst_ip = packet.destination();
-        inner.src_proto = packet.source_protocol();
+        inner.dst_ip = dst;
+        inner.src_proto = Ok(src_proto);
     });
 }
 
@@ -862,7 +942,11 @@ pub fn record_translated_packet(packet: &IpPacket) {
 /// `src` is unknown for relayed sends and omitted from the flow's outer tuple.
 pub fn record_transmit(src: Option<SocketAddr>, dst: SocketAddr) {
     update_current_flow(|data| {
-        data.outer_tx = Some(FlowContext::new(src, dst, data.now_utc));
+        let Some(packet) = data.packet else {
+            return;
+        };
+
+        data.outer_tx = Some(FlowContext::new(src, dst, packet.now));
     });
 }
 
@@ -891,21 +975,31 @@ struct InnerFlow {
     tcp_fin: bool,
     tcp_rst: bool,
 
+    /// The first packet's payload length.
     payload_len: usize,
+    /// How many packets of the flow were observed, and their payload bytes in total.
+    packets: u64,
+    bytes: u64,
 }
 
 impl From<&IpPacket> for InnerFlow {
+    #[inline(always)]
     fn from(packet: &IpPacket) -> Self {
+        let tcp_flags = packet.tcp_flags().unwrap_or_default();
+        let payload_len = packet.layer4_payload_len();
+
         InnerFlow {
             src_ip: packet.source(),
             dst_ip: packet.destination(),
             src_proto: packet.source_protocol(),
             dst_proto: packet.destination_protocol(),
-            tcp_syn: packet.as_tcp().map(|tcp| tcp.syn()).unwrap_or(false),
-            tcp_ack: packet.as_tcp().map(|tcp| tcp.ack()).unwrap_or(false),
-            tcp_fin: packet.as_tcp().map(|tcp| tcp.fin()).unwrap_or(false),
-            tcp_rst: packet.as_tcp().map(|tcp| tcp.rst()).unwrap_or(false),
-            payload_len: packet.layer4_payload_len(),
+            tcp_syn: tcp_flags.contains(TcpFlags::SYN),
+            tcp_ack: tcp_flags.contains(TcpFlags::ACK),
+            tcp_fin: tcp_flags.contains(TcpFlags::FIN),
+            tcp_rst: tcp_flags.contains(TcpFlags::RST),
+            payload_len,
+            packets: 1,
+            bytes: payload_len as u64,
         }
     }
 }
@@ -929,8 +1023,8 @@ impl FlowProtocol {
 /// The closing half of a flow log, present only once the flow has ended.
 #[derive(Debug)]
 pub struct FlowClose {
-    pub flow_end: DateTime<Utc>,
-    pub last_packet: DateTime<Utc>,
+    pub flow_end: Timestamp,
+    pub last_packet: Timestamp,
     pub rx_packets: u64,
     pub tx_packets: u64,
     pub rx_bytes: u64,
@@ -956,7 +1050,7 @@ pub struct Record {
     /// so a tuple the flow returned to appears again.
     pub outers: Vec<FlowContext>,
 
-    pub flow_start: DateTime<Utc>,
+    pub flow_start: Timestamp,
     pub close: Option<FlowClose>,
 }
 
@@ -976,7 +1070,7 @@ impl Record {
         )
     }
 
-    fn tcp_close<S>(key: TcpFlowKey<S>, value: TcpFlowValue, end: DateTime<Utc>) -> Self {
+    fn tcp_close<S>(key: TcpFlowKey<S>, value: TcpFlowValue, end: Timestamp) -> Self {
         let close = FlowClose::from_stats(&value.stats, end, value.last_packet);
 
         Self::new(
@@ -987,7 +1081,7 @@ impl Record {
             key.dst_port,
             value.ingest_token,
             value.domain,
-            value.contexts.into_vec(),
+            value.contexts.to_vec(),
             value.start,
             Some(close),
         )
@@ -1008,7 +1102,7 @@ impl Record {
         )
     }
 
-    fn udp_close<S>(key: UdpFlowKey<S>, value: UdpFlowValue, end: DateTime<Utc>) -> Self {
+    fn udp_close<S>(key: UdpFlowKey<S>, value: UdpFlowValue, end: Timestamp) -> Self {
         let close = FlowClose::from_stats(&value.stats, end, value.last_packet);
 
         Self::new(
@@ -1019,7 +1113,7 @@ impl Record {
             key.dst_port,
             value.ingest_token,
             value.domain,
-            value.contexts.into_vec(),
+            value.contexts.to_vec(),
             value.start,
             Some(close),
         )
@@ -1035,7 +1129,7 @@ impl Record {
         ingest_token: IngestToken,
         domain: Option<DomainName>,
         outers: Vec<FlowContext>,
-        flow_start: DateTime<Utc>,
+        flow_start: Timestamp,
         close: Option<FlowClose>,
     ) -> Self {
         Self {
@@ -1054,7 +1148,7 @@ impl Record {
 }
 
 impl FlowClose {
-    fn from_stats(stats: &FlowStats, end: DateTime<Utc>, last_packet: DateTime<Utc>) -> Self {
+    fn from_stats(stats: &FlowStats, end: Timestamp, last_packet: Timestamp) -> Self {
         Self {
             flow_end: end,
             last_packet,
@@ -1116,9 +1210,9 @@ pub fn emit(record: &Record) {
 
                 outers = %Outers(&record.outers),
 
-                flow_start = ?record.flow_start,
-                flow_end = close.map(|c| tracing::field::debug(c.flow_end)),
-                last_packet = close.map(|c| tracing::field::debug(c.last_packet)),
+                flow_start = %Rfc3339(record.flow_start),
+                flow_end = close.map(|c| tracing::field::display(Rfc3339(c.flow_end))),
+                last_packet = close.map(|c| tracing::field::display(Rfc3339(c.last_packet))),
                 rx_packets = close.map(|c| c.rx_packets),
                 tx_packets = close.map(|c| c.tx_packets),
                 rx_bytes = close.map(|c| c.rx_bytes),
@@ -1147,6 +1241,23 @@ impl std::fmt::Display for Outers<'_> {
         serde_json::to_writer(FmtWriter(f), self.0).map_err(|_| std::fmt::Error)?;
 
         Ok(())
+    }
+}
+
+/// Renders a timestamp in RFC 3339 with 0, 3, 6 or 9 fractional digits, the
+/// format of all timestamps in flow logs.
+struct Rfc3339(Timestamp);
+
+impl std::fmt::Display for Rfc3339 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let precision = match self.0.subsec_nanosecond() {
+            0 => 0,
+            nanos if nanos % 1_000_000 == 0 => 3,
+            nanos if nanos % 1_000 == 0 => 6,
+            _ => 9,
+        };
+
+        write!(f, "{:.precision$}", self.0)
     }
 }
 
@@ -1190,8 +1301,8 @@ struct UdpFlowKey<S> {
 
 #[derive(Debug)]
 struct TcpFlowValue {
-    start: DateTime<Utc>,
-    last_packet: DateTime<Utc>,
+    start: Timestamp,
+    last_packet: Timestamp,
     stats: FlowStats,
     /// The outer (transport) tuples the flow has used, appended on every change,
     /// so a tuple the flow returned to appears again.
@@ -1210,8 +1321,8 @@ struct TcpFlowValue {
 
 #[derive(Debug)]
 struct UdpFlowValue {
-    start: DateTime<Utc>,
-    last_packet: DateTime<Utc>,
+    start: Timestamp,
+    last_packet: Timestamp,
     stats: FlowStats,
     /// The outer (transport) tuples the flow has used, appended on every change,
     /// so a tuple the flow returned to appears again.
@@ -1232,20 +1343,20 @@ struct FlowStats {
 }
 
 impl FlowStats {
-    fn with_tx(mut self, payload_len: u64) -> Self {
-        self.inc_tx(payload_len);
+    fn with_tx(mut self, packets: u64, bytes: u64) -> Self {
+        self.inc_tx(packets, bytes);
 
         self
     }
 
-    fn inc_tx(&mut self, payload_len: u64) {
-        self.tx_packets += 1;
-        self.tx_bytes += payload_len;
+    fn inc_tx(&mut self, packets: u64, bytes: u64) {
+        self.tx_packets += packets;
+        self.tx_bytes += bytes;
     }
 
-    fn inc_rx(&mut self, payload_len: u64) {
-        self.rx_packets += 1;
-        self.rx_bytes += payload_len;
+    fn inc_rx(&mut self, packets: u64, bytes: u64) {
+        self.rx_packets += packets;
+        self.rx_bytes += bytes;
     }
 }
 
@@ -1263,7 +1374,8 @@ pub struct FlowContext {
     pub src_port: Option<u16>,
     pub dst_ip: IpAddr,
     pub dst_port: u16,
-    pub path_activated_at: DateTime<Utc>,
+    #[serde(serialize_with = "serialize_rfc3339")]
+    pub path_activated_at: Timestamp,
 }
 
 impl FlowContext {
@@ -1272,7 +1384,7 @@ impl FlowContext {
     pub fn new(
         initiator: impl Into<Option<SocketAddr>>,
         responder: SocketAddr,
-        path_activated_at: DateTime<Utc>,
+        path_activated_at: Timestamp,
     ) -> Self {
         let initiator = initiator.into();
 
@@ -1304,6 +1416,13 @@ impl PartialEq for FlowContext {
 }
 
 impl Eq for FlowContext {}
+
+fn serialize_rfc3339<S>(timestamp: &Timestamp, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serializer.collect_str(&Rfc3339(*timestamp))
+}
 
 /// Appends `context` to a flow's outer tuples if it differs from the current one.
 ///
@@ -1396,12 +1515,12 @@ mod tests {
         let old = FlowContext::new(
             "10.0.0.1:8080".parse::<SocketAddr>().unwrap(),
             "192.168.0.1:443".parse().unwrap(),
-            DateTime::UNIX_EPOCH,
+            Timestamp::UNIX_EPOCH,
         );
         let new = FlowContext::new(
             "1.1.1.1:50000".parse::<SocketAddr>().unwrap(),
             "192.168.0.1:443".parse().unwrap(),
-            DateTime::UNIX_EPOCH,
+            Timestamp::UNIX_EPOCH,
         );
 
         let diff = FlowContextDiff::new(old, new);

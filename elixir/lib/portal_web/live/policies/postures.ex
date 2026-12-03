@@ -13,11 +13,13 @@ defmodule PortalWeb.Policies.Postures do
 
   alias __MODULE__.{Checks, Database, JSONSpan}
   alias Portal.Policies.Postures
+  alias Portal.Policies.Postures.Fields
 
   @type t :: %{
           availability: :enabled | :locked,
           connected: [atom()],
           trust_anchors?: boolean(),
+          device_trust: :none | :organization,
           tab: :simple | :json,
           wire: map() | nil,
           saved: map() | nil,
@@ -30,11 +32,12 @@ defmodule PortalWeb.Policies.Postures do
     if Portal.Account.device_posture_enabled?(account), do: :enabled, else: :locked
   end
 
-  @spec for_account(Portal.Account.t(), Postures.t() | nil) :: t()
-  def for_account(account, postures \\ nil) do
+  @spec for_account(Portal.Account.t(), Postures.t() | nil, :none | :organization) :: t()
+  def for_account(account, postures \\ nil, device_trust \\ :none) do
     new(availability(account), postures,
       connected: Database.list_connected_provider_types(account.id),
-      trust_anchors?: Database.trust_anchors?(account.id)
+      trust_anchors?: Database.trust_anchors?(account.id),
+      device_trust: device_trust
     )
   end
 
@@ -46,6 +49,7 @@ defmodule PortalWeb.Policies.Postures do
       availability: availability,
       connected: Keyword.get(opts, :connected, []),
       trust_anchors?: Keyword.get(opts, :trust_anchors?, true),
+      device_trust: Keyword.get(opts, :device_trust, :none),
       tab: :simple,
       wire: wire,
       saved: wire,
@@ -115,6 +119,15 @@ defmodule PortalWeb.Policies.Postures do
     end
   end
 
+  # Without a trust anchor it can only be turned off.
+  def handle_event("postures_device_trust", %{"policy" => %{"device_trust" => "organization"}}, state) do
+    if state.trust_anchors?, do: %{state | device_trust: :organization}, else: state
+  end
+
+  def handle_event("postures_device_trust", %{"policy" => %{"device_trust" => "none"}}, state) do
+    %{state | device_trust: :none}
+  end
+
   def handle_event(_event, _params, state), do: state
 
   @doc """
@@ -146,6 +159,35 @@ defmodule PortalWeb.Policies.Postures do
   def check_available?(state, check) do
     :firezone in check.providers or Enum.any?(check.providers, &(&1 in state.connected))
   end
+
+  @doc """
+  The provider types custom rules read that no enabled provider of the account
+  answers, in catalog order. Checks are judged one by one with
+  `check_available?/2` instead, since one connected provider is enough for them.
+  """
+  @spec unconnected_providers(t()) :: [atom()]
+  def unconnected_providers(state) do
+    if checks(state) == :custom do
+      referenced = provider_types(state.wire)
+      Enum.filter(Fields.providers(), &(&1 != :firezone and &1 in referenced and &1 not in state.connected))
+    else
+      []
+    end
+  end
+
+  defp provider_types(%{"field" => field}) when is_binary(field) do
+    [name | _rest] = String.split(field, ".", parts: 2)
+
+    case Fields.fetch_provider(name) do
+      {:ok, provider} -> [provider]
+      :error -> []
+    end
+  end
+
+  defp provider_types(%{"not" => node}), do: provider_types(node)
+  defp provider_types(%{"and" => nodes}) when is_list(nodes), do: Enum.flat_map(nodes, &provider_types/1)
+  defp provider_types(%{"or" => nodes}) when is_list(nodes), do: Enum.flat_map(nodes, &provider_types/1)
+  defp provider_types(_node), do: []
 
   @doc "Pretty JSON for a wire map, with leaf keys in reading order."
   @spec pretty(map() | nil) :: String.t()
@@ -251,7 +293,9 @@ defmodule PortalWeb.Policies.Postures do
   defp pad(indent), do: String.duplicate("  ", indent)
 
   defp check_name(wire) do
-    Enum.find_value(Checks.all(), fn check -> check.expansion == wire and check.name end)
+    Enum.find_value(Checks.all(), fn check ->
+      (check.expansion == wire or wire in check.previous) and check.name
+    end)
   end
 
   defp wire_for([]), do: nil
@@ -265,14 +309,15 @@ defmodule PortalWeb.Policies.Postures do
 
   defmodule Database do
     import Ecto.Query
-    alias Portal.{Defender, Intune, Iru, Safe, Santa, SentinelOne}
+    alias Portal.{Defender, Intune, Iru, Safe, Santa, SentinelOne, Sophos}
 
     @providers %{
       "intune" => {Intune.PostureProvider, :intune},
       "iru" => {Iru.PostureProvider, :iru},
       "defender" => {Defender.PostureProvider, :defender},
       "santa" => {Santa.PostureProvider, :santa},
-      "sentinelone" => {SentinelOne.PostureProvider, :sentinelone}
+      "sentinelone" => {SentinelOne.PostureProvider, :sentinelone},
+      "sophos" => {Sophos.PostureProvider, :sophos}
     }
 
     # A `limit` on any branch would apply to the whole union, so the branches
@@ -292,7 +337,7 @@ defmodule PortalWeb.Policies.Postures do
     end
 
     def trust_anchors?(account_id) do
-      from(t in Portal.TrustAnchorCertificate, where: t.account_id == ^account_id)
+      from(t in Portal.TrustAnchorCertificate, where: t.account_id == ^account_id and not t.system)
       |> Safe.unscoped()
       |> Safe.exists?()
     end

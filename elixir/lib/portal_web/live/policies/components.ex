@@ -89,6 +89,7 @@ defmodule PortalWeb.Policies.Components do
   attr :account, :any, required: true
   attr :policy, :any, default: nil
   attr :providers, :list, default: []
+  attr :disabled_providers, :list, default: []
   attr :x509_auth_provider_id, :string, default: nil
   attr :has_trust_anchors?, :boolean, default: false
   attr :subject, :any, required: true
@@ -142,6 +143,7 @@ defmodule PortalWeb.Policies.Components do
         account={@account}
         subject={@subject}
         providers={@providers}
+        disabled_providers={@disabled_providers}
         x509_auth_provider_id={@x509_auth_provider_id}
         has_trust_anchors?={@has_trust_anchors?}
         panel_form={@panel.panel_form}
@@ -158,6 +160,7 @@ defmodule PortalWeb.Policies.Components do
         account={@account}
         subject={@subject}
         providers={@providers}
+        disabled_providers={@disabled_providers}
         x509_auth_provider_id={@x509_auth_provider_id}
         has_trust_anchors?={@has_trust_anchors?}
         panel_form={@panel.panel_form}
@@ -190,7 +193,9 @@ defmodule PortalWeb.Policies.Components do
         :if={@policy && @panel.panel_view == :list}
         account={@account}
         policy={@policy}
+        connected_posture_providers={@postures.connected}
         providers={@providers}
+        disabled_providers={@disabled_providers}
         x509_auth_provider_id={@x509_auth_provider_id}
         has_trust_anchors?={@has_trust_anchors?}
         tab={@panel.panel_tab}
@@ -208,6 +213,7 @@ defmodule PortalWeb.Policies.Components do
   attr :account, :any, required: true
   attr :subject, :any, required: true
   attr :providers, :list, default: []
+  attr :disabled_providers, :list, default: []
   attr :x509_auth_provider_id, :string, default: nil
   attr :has_trust_anchors?, :boolean, default: false
   attr :panel_form, :any, default: nil
@@ -235,6 +241,7 @@ defmodule PortalWeb.Policies.Components do
           mode={@mode}
           subject={@subject}
           providers={@providers}
+          disabled_providers={@disabled_providers}
           x509_auth_provider_id={@x509_auth_provider_id}
           has_trust_anchors?={@has_trust_anchors?}
           panel_form={@panel_form}
@@ -269,6 +276,7 @@ defmodule PortalWeb.Policies.Components do
   attr :account, :any, required: true
   attr :subject, :any, required: true
   attr :providers, :list, default: []
+  attr :disabled_providers, :list, default: []
   attr :x509_auth_provider_id, :string, default: nil
   attr :has_trust_anchors?, :boolean, default: false
   attr :panel_form, :any, default: nil
@@ -297,6 +305,7 @@ defmodule PortalWeb.Policies.Components do
           panel_active_conditions={@panel_active_conditions}
           panel_conditions_dropdown_open={@panel_conditions_dropdown_open}
           providers={@providers}
+          disabled_providers={@disabled_providers}
           x509_auth_provider_id={@x509_auth_provider_id}
           has_trust_anchors?={@has_trust_anchors?}
           conditions_state={@conditions_state}
@@ -493,7 +502,6 @@ defmodule PortalWeb.Policies.Components do
         <div>
           <div class="flex items-center gap-2">
             <p class="text-xs font-semibold text-body">Flow log reporting</p>
-            <Core.new_badge data-flow-logs-new-badge="true" />
           </div>
           <p class="text-xs text-subtle">
             Report flow logs for connections created by this Policy
@@ -541,6 +549,7 @@ defmodule PortalWeb.Policies.Components do
   attr :panel_active_conditions, :list, default: []
   attr :panel_conditions_dropdown_open, :boolean, default: false
   attr :providers, :list, default: []
+  attr :disabled_providers, :list, default: []
   attr :x509_auth_provider_id, :string, default: nil
   attr :has_trust_anchors?, :boolean, default: false
   attr :conditions_state, :map, required: true
@@ -580,6 +589,7 @@ defmodule PortalWeb.Policies.Components do
           <.policy_conditions_cards
             panel_active_conditions={@panel_active_conditions}
             providers={@providers}
+            disabled_providers={@disabled_providers}
             account={@account}
             x509_auth_provider_id={@x509_auth_provider_id}
             has_trust_anchors?={@has_trust_anchors?}
@@ -629,6 +639,7 @@ defmodule PortalWeb.Policies.Components do
   attr :panel_active_conditions, :list, default: []
   attr :account, :any, required: true
   attr :providers, :list, default: []
+  attr :disabled_providers, :list, default: []
   attr :x509_auth_provider_id, :string, default: nil
   attr :has_trust_anchors?, :boolean, default: false
   attr :conditions_state, :map, required: true
@@ -647,6 +658,7 @@ defmodule PortalWeb.Policies.Components do
         type={type}
         account={@account}
         providers={@providers}
+        disabled_providers={@disabled_providers}
         x509_auth_provider_id={@x509_auth_provider_id}
         has_trust_anchors?={@has_trust_anchors?}
         conditions_state={@conditions_state}
@@ -680,7 +692,6 @@ defmodule PortalWeb.Policies.Components do
             class="w-full text-left px-3 py-1.5 text-xs text-body hover:text-heading hover:bg-raised transition-colors"
           >
             {condition_type_label(type)}
-            <.condition_new_badge type={type} />
           </button>
         </div>
       </div>
@@ -707,6 +718,7 @@ defmodule PortalWeb.Policies.Components do
   attr :account, :any, required: true
   attr :policy, :any, required: true
   attr :providers, :list, default: []
+  attr :disabled_providers, :list, default: []
   attr :x509_auth_provider_id, :string, default: nil
   attr :has_trust_anchors?, :boolean, default: false
   attr :tab, :atom, default: :overview
@@ -716,15 +728,18 @@ defmodule PortalWeb.Policies.Components do
   attr :policy_authorizations_page, :integer, default: 1
   attr :policy_authorizations_has_next, :boolean, default: false
   attr :policy_authorizations_expanded_id, :string, default: nil
+  attr :connected_posture_providers, :list, default: nil
 
   def policy_details_view(assigns) do
     ~H"""
     <div class="flex flex-col h-full overflow-hidden">
       <.policy_details_header policy={@policy} />
       <.policy_details_layout
+        connected_posture_providers={@connected_posture_providers}
         account={@account}
         policy={@policy}
         providers={@providers}
+        disabled_providers={@disabled_providers}
         x509_auth_provider_id={@x509_auth_provider_id}
         has_trust_anchors?={@has_trust_anchors?}
         tab={@tab}
@@ -742,6 +757,7 @@ defmodule PortalWeb.Policies.Components do
   attr :account, :any, required: true
   attr :policy, :any, required: true
   attr :providers, :list, default: []
+  attr :disabled_providers, :list, default: []
   attr :x509_auth_provider_id, :string, default: nil
   attr :has_trust_anchors?, :boolean, default: false
   attr :tab, :atom, default: :overview
@@ -751,6 +767,7 @@ defmodule PortalWeb.Policies.Components do
   attr :policy_authorizations_page, :integer, default: 1
   attr :policy_authorizations_has_next, :boolean, default: false
   attr :policy_authorizations_expanded_id, :string, default: nil
+  attr :connected_posture_providers, :list, default: nil
 
   def policy_details_layout(assigns) do
     ~H"""
@@ -794,9 +811,11 @@ defmodule PortalWeb.Policies.Components do
         <div :if={@tab == :overview} class="flex-1 overflow-y-auto">
           <.policy_access_mapping account={@account} policy={@policy} />
           <.policy_conditions_list
+            connected_posture_providers={@connected_posture_providers}
             account={@account}
             policy={@policy}
             providers={@providers}
+            disabled_providers={@disabled_providers}
             x509_auth_provider_id={@x509_auth_provider_id}
             has_trust_anchors?={@has_trust_anchors?}
           />
@@ -944,8 +963,10 @@ defmodule PortalWeb.Policies.Components do
   attr :account, :any, required: true
   attr :policy, :any, required: true
   attr :providers, :list, default: []
+  attr :disabled_providers, :list, default: []
   attr :x509_auth_provider_id, :string, default: nil
   attr :has_trust_anchors?, :boolean, default: false
+  attr :connected_posture_providers, :list, default: nil
 
   def policy_conditions_list(assigns) do
     ~H"""
@@ -972,12 +993,13 @@ defmodule PortalWeb.Policies.Components do
             account={@account}
             condition={condition}
             providers={@providers}
+            disabled_providers={@disabled_providers}
             x509_auth_provider_id={@x509_auth_provider_id}
             has_trust_anchors?={@has_trust_anchors?}
           />
         </ul>
       <% end %>
-      <PostureComponents.postures_summary postures={@policy.postures} />
+      <PostureComponents.postures_summary postures={@policy.postures} connected={@connected_posture_providers} />
     </div>
     """
   end
@@ -985,6 +1007,7 @@ defmodule PortalWeb.Policies.Components do
   attr :account, :any, required: true
   attr :condition, :map, required: true
   attr :providers, :list, default: []
+  attr :disabled_providers, :list, default: []
   attr :x509_auth_provider_id, :string, default: nil
   attr :has_trust_anchors?, :boolean, default: false
 
@@ -998,7 +1021,15 @@ defmodule PortalWeb.Policies.Components do
         <.policy_tod_condition_values values={@condition.values} />
       <% else %>
         <div class="text-xs text-body flex-1 min-w-0 mt-0.5 space-y-2">
-          <span>{condition_values_display(@condition, @providers, @account)}</span>
+          <.auth_provider_condition_values
+            :if={@condition.property == :auth_provider_id}
+            values={@condition.values}
+            providers={@providers}
+            disabled_providers={@disabled_providers}
+          />
+          <span :if={@condition.property != :auth_provider_id}>
+            {condition_values_display(@condition, @providers, @account)}
+          </span>
           <.x509_trust_anchor_warning
             show?={
               @condition.property == :auth_provider_id and not @has_trust_anchors? and
@@ -1012,6 +1043,74 @@ defmodule PortalWeb.Policies.Components do
     </li>
     """
   end
+
+  attr :values, :list, required: true
+  attr :providers, :list, default: []
+  attr :disabled_providers, :list, default: []
+
+  defp auth_provider_condition_values(assigns) do
+    assigns =
+      assign(
+        assigns,
+        :labels,
+        auth_provider_labels(assigns.values, assigns.providers, assigns.disabled_providers)
+      )
+
+    ~H"""
+    <span class="inline-flex flex-wrap items-center gap-x-1 gap-y-0.5">
+      <Core.intersperse_blocks>
+        <:separator>,</:separator>
+        <:item :for={label <- @labels}>
+          <span :if={label.status == :active}>{label.name}</span>
+          <.unavailable_auth_provider :if={label.status != :active} label={label} />
+        </:item>
+      </Core.intersperse_blocks>
+    </span>
+    """
+  end
+
+  attr :label, :map, required: true
+
+  defp unavailable_auth_provider(assigns) do
+    ~H"""
+    <span
+      class="inline-flex items-center gap-1 text-warning"
+      title={unavailable_auth_provider_hint(@label.status)}
+      data-auth-provider-status={@label.status}
+    >
+      <Core.icon name="ri-error-warning-line" class="w-3 h-3 shrink-0" />
+      {unavailable_auth_provider_name(@label)}
+    </span>
+    """
+  end
+
+  # Conditions store provider IDs without a foreign key, so a value can outlive its provider.
+  @spec auth_provider_labels([String.t()], list(), list()) :: [
+          %{id: String.t(), status: :active | :disabled | :deleted, name: String.t() | nil}
+        ]
+  defp auth_provider_labels(values, providers, disabled_providers) do
+    Enum.map(values, fn id ->
+      cond do
+        provider = Enum.find(providers, &(&1.id == id)) ->
+          %{id: id, status: :active, name: provider.name}
+
+        provider = Enum.find(disabled_providers, &(&1.id == id)) ->
+          %{id: id, status: :disabled, name: provider.name}
+
+        true ->
+          %{id: id, status: :deleted, name: nil}
+      end
+    end)
+  end
+
+  defp unavailable_auth_provider_name(%{status: :disabled, name: name}), do: "#{name} (disabled)"
+  defp unavailable_auth_provider_name(%{status: :deleted}), do: "Deleted provider"
+
+  defp unavailable_auth_provider_hint(:disabled),
+    do: "This provider is disabled. Users can't sign in with it until it is enabled again."
+
+  defp unavailable_auth_provider_hint(:deleted),
+    do: "This provider was deleted. Update this condition to use another provider."
 
   attr :values, :list, required: true
 
@@ -1228,6 +1327,12 @@ defmodule PortalWeb.Policies.Components do
             {if @policy.flow_log_uploads_enabled, do: "Enabled", else: "Disabled"}
           </dd>
         </div>
+        <div>
+          <dt class="text-[10px] text-subtle mb-0.5">Device trust</dt>
+          <dd class="text-xs text-body font-medium">
+            {if @policy.device_trust == :organization, do: "Organization PKI", else: "Not required"}
+          </dd>
+        </div>
         <div :if={@policy.description}>
           <dt class="text-[10px] text-subtle mb-0.5">Description</dt>
           <dd class="text-xs text-body font-medium">{@policy.description}</dd>
@@ -1251,7 +1356,7 @@ defmodule PortalWeb.Policies.Components do
           :if={!@policy.is_disabled and not @confirm_disable_policy}
           phx-click="confirm_disable_policy"
           style="warning"
-          icon="ri-pause-line"
+          icon="ri-pause-circle-line"
         >
           Disable policy
         </Form.action_button>
@@ -1278,7 +1383,7 @@ defmodule PortalWeb.Policies.Components do
           :if={@policy.is_disabled}
           phx-click="enable_policy"
           style="success"
-          icon="ri-play-line"
+          icon="ri-play-circle-line"
         >
           Enable policy
         </Form.action_button>
@@ -1328,7 +1433,6 @@ defmodule PortalWeb.Policies.Components do
 
   @spec condition_short_label(atom()) :: String.t()
   def condition_short_label(:client_verified), do: "Verified"
-  def condition_short_label(:device_attested), do: "Attested"
   def condition_short_label(:auth_provider_id), do: "Auth"
   def condition_short_label(:remote_ip_location_region), do: "Location"
   def condition_short_label(:remote_ip), do: "IP Range"
@@ -1337,10 +1441,6 @@ defmodule PortalWeb.Policies.Components do
 
   @spec condition_type_badge_class(atom()) :: String.t()
   defp condition_type_badge_class(:client_verified),
-    do:
-      "inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium shrink-0 text-success bg-success-light"
-
-  defp condition_type_badge_class(:device_attested),
     do:
       "inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium shrink-0 text-success bg-success-light"
 
@@ -1367,23 +1467,6 @@ defmodule PortalWeb.Policies.Components do
   @spec condition_values_display(map(), list(), any()) :: String.t()
   defp condition_values_display(%{property: :client_verified}, _providers, _account),
     do: "Device must be verified"
-
-  defp condition_values_display(%{property: :device_attested}, _providers, _account),
-    do: "Devices must have a trusted X.509 certificate"
-
-  defp condition_values_display(
-         %{property: :auth_provider_id, values: values},
-         providers,
-         _account
-       ) do
-    names =
-      values
-      |> Enum.map(fn id -> Enum.find(providers, &(&1.id == id)) end)
-      |> Enum.reject(&is_nil/1)
-      |> Enum.map(& &1.name)
-
-    if names == [], do: Enum.join(values, ", "), else: Enum.join(names, ", ")
-  end
 
   defp condition_values_display(
          %{property: :remote_ip_location_region, values: values},
@@ -1461,149 +1544,8 @@ defmodule PortalWeb.Policies.Components do
     end
   end
 
-  def conditions(assigns) do
-    ~H"""
-    <span :if={@conditions == []} class="text-subtle">
-      There are no conditions defined for this policy.
-    </span>
-    <span :if={@conditions != []} class="flex flex-wrap">
-      <span class="mr-1">This policy can be used</span>
-      <.condition
-        :for={condition <- @conditions}
-        account={@account}
-        providers={@providers}
-        property={condition.property}
-        operator={condition.operator}
-        values={condition.values}
-      />
-    </span>
-    """
-  end
-
-  defp condition(%{property: :remote_ip_location_region} = assigns) do
-    ~H"""
-    <span :if={@values != []} class="mr-1">
-      <span :if={@operator == :is_in}>from</span>
-      <span :if={@operator == :is_not_in}>from any counties except</span>
-      <span class="font-medium">
-        {@values |> Enum.map(&Portal.Geo.country_common_name!/1) |> Enum.join(", ")}
-      </span>
-    </span>
-    """
-  end
-
-  defp condition(%{property: :remote_ip} = assigns) do
-    ~H"""
-    <span :if={@values != []} class="mr-1">
-      <span>from IP addresses that are</span> <span :if={@operator == :is_in_cidr}>in</span>
-      <span :if={@operator == :is_not_in_cidr}>not in</span>
-      <span class="font-medium">{Enum.join(@values, ", ")}</span>
-    </span>
-    """
-  end
-
-  defp condition(%{property: :auth_provider_id} = assigns) do
-    assigns =
-      assign(
-        assigns,
-        :providers,
-        assigns.values
-        |> Enum.map(fn provider_id ->
-          Enum.find(assigns.providers, fn provider ->
-            provider.id == provider_id
-          end)
-        end)
-        |> Enum.reject(&is_nil/1)
-      )
-
-    ~H"""
-    <span :if={@providers != []} class="flex flex-wrap space-x-1 mr-1">
-      <span>when signed in</span>
-      <span :if={@operator == :is_in}>with</span>
-      <span :if={@operator == :is_not_in}>not with</span>
-      <Core.intersperse_blocks>
-        <:separator>,</:separator>
-
-        <:item :for={provider <- @providers}>
-          <Navigation.link
-            navigate={~p"/#{@account}/settings/authentication"}
-            class={[Core.link_style(), "font-medium"]}
-          >
-            {provider.name}
-          </Navigation.link>
-        </:item>
-      </Core.intersperse_blocks>
-      <span>provider(s)</span>
-    </span>
-    """
-  end
-
-  defp condition(%{property: :client_verified} = assigns) do
-    ~H"""
-    <span :if={@values != []} class="mr-1">
-      <span>by clients that are</span>
-      <span :if={@values == ["true"]}>verified</span>
-      <span :if={@values == ["false"]}>not verified</span>
-    </span>
-    """
-  end
-
-  defp condition(%{property: :device_attested} = assigns) do
-    ~H"""
-    <span :if={@values != []} class="mr-1">
-      <span>by clients that are</span>
-      <span :if={@values == ["true"]}>attested</span>
-      <span :if={@values == ["false"]}>not attested</span>
-    </span>
-    """
-  end
-
-  defp condition(%{property: :current_utc_datetime, values: values} = assigns) do
-    assigns =
-      assign_new(assigns, :tz_time_ranges_by_dow, fn ->
-        {:ok, ranges} = Portal.Policies.Evaluator.parse_days_of_week_time_ranges(values)
-
-        ranges
-        |> Enum.reject(fn {_dow, time_ranges} -> time_ranges == [] end)
-        |> Enum.map(fn {dow, time_ranges} -> {dow, group_ranges_by_timezone(time_ranges)} end)
-        |> Enum.sort_by(fn {dow, _time_ranges_by_timezone} -> day_of_week_index(dow) end)
-      end)
-
-    ~H"""
-    <span class="flex flex-wrap space-x-1 mr-1">
-      on
-      <Core.intersperse_blocks>
-        <:separator>,</:separator>
-
-        <:item :for={{day_of_week, tz_time_ranges} <- @tz_time_ranges_by_dow}>
-          <span class="ml-1 font-medium">
-            {day_of_week_name(day_of_week) <> "s"}
-            <span :for={{timezone, time_ranges} <- tz_time_ranges}>
-              {"(" <>
-                Enum.map_join(time_ranges, ", ", fn {from, to} ->
-                  "#{from} - #{to}"
-                end) <> " #{timezone})"}
-            </span>
-          </span>
-        </:item>
-      </Core.intersperse_blocks>
-    </span>
-    """
-  end
-
-  for {code, name} <- @days_of_week do
-    defp day_of_week_name(unquote(code)), do: unquote(name)
-  end
-
   for {{code, _name}, index} <- Enum.with_index(@days_of_week) do
     def day_of_week_index(unquote(code)), do: unquote(index)
-  end
-
-  defp group_ranges_by_timezone(time_ranges) do
-    Enum.reduce(time_ranges, %{}, fn {starts_at, ends_at, timezone}, acc ->
-      range = {starts_at, ends_at}
-      Map.update(acc, timezone, [range], fn ranges -> [range | ranges] end)
-    end)
   end
 
   @spec available_conditions(map() | nil) :: [atom()]
@@ -1612,8 +1554,7 @@ defmodule PortalWeb.Policies.Components do
       :remote_ip_location_region,
       :remote_ip,
       :auth_provider_id,
-      :client_verified,
-      :device_attested
+      :client_verified
     ]
 
   def available_conditions(_resource),
@@ -1622,13 +1563,11 @@ defmodule PortalWeb.Policies.Components do
       :remote_ip,
       :auth_provider_id,
       :client_verified,
-      :device_attested,
       :current_utc_datetime
     ]
 
   @spec condition_type_label(atom()) :: String.t()
   def condition_type_label(:client_verified), do: "Require Verified Device"
-  def condition_type_label(:device_attested), do: "Require Attestation"
   def condition_type_label(:auth_provider_id), do: "Authentication Provider"
   def condition_type_label(:remote_ip_location_region), do: "Device Location"
   def condition_type_label(:remote_ip), do: "IP Range"
@@ -1645,6 +1584,7 @@ defmodule PortalWeb.Policies.Components do
   attr :type, :atom, required: true
   attr :account, :any, default: nil
   attr :providers, :list, default: []
+  attr :disabled_providers, :list, default: []
   attr :x509_auth_provider_id, :string, default: nil
   attr :has_trust_anchors?, :boolean, default: false
   attr :conditions_state, :map, required: true
@@ -1652,7 +1592,6 @@ defmodule PortalWeb.Policies.Components do
   def grant_condition_card(assigns) do
     ~H"""
     <.grant_client_verified_condition_card :if={@type == :client_verified} type={@type} />
-    <.grant_device_attested_condition_card :if={@type == :device_attested} type={@type} />
     <.grant_ip_range_condition_card
       :if={@type == :remote_ip}
       type={@type}
@@ -1672,6 +1611,7 @@ defmodule PortalWeb.Policies.Components do
       type={@type}
       account={@account}
       providers={@providers}
+      disabled_providers={@disabled_providers}
       x509_auth_provider_id={@x509_auth_provider_id}
       has_trust_anchors?={@has_trust_anchors?}
       auth_provider_operator={@conditions_state.auth_provider_operator}
@@ -1691,22 +1631,11 @@ defmodule PortalWeb.Policies.Components do
 
   attr :type, :atom, required: true
 
-  defp condition_new_badge(%{type: :device_attested} = assigns) do
-    ~H"""
-    <Core.new_badge class="ml-1.5" data-condition-new-badge />
-    """
-  end
-
-  defp condition_new_badge(assigns), do: ~H""
-
-  attr :type, :atom, required: true
-
   defp grant_condition_card_header(assigns) do
     ~H"""
     <div class="flex items-center justify-between px-3 py-2 bg-raised border-b border-border">
       <span class="text-xs font-medium text-heading">
         {condition_type_label(@type)}
-        <.condition_new_badge type={@type} />
       </span>
       <button
         type="button"
@@ -1740,31 +1669,6 @@ defmodule PortalWeb.Policies.Components do
       <input
         type="hidden"
         name="policy[conditions][client_verified][values][]"
-        value="true"
-      />
-    </div>
-    """
-  end
-
-  attr :type, :atom, required: true
-
-  defp grant_device_attested_condition_card(assigns) do
-    ~H"""
-    <div class="rounded-lg border border-border overflow-hidden">
-      <.grant_condition_card_header type={@type} />
-      <input
-        type="hidden"
-        name="policy[conditions][device_attested][property]"
-        value="device_attested"
-      />
-      <input
-        type="hidden"
-        name="policy[conditions][device_attested][operator]"
-        value="is"
-      />
-      <input
-        type="hidden"
-        name="policy[conditions][device_attested][values][]"
         value="true"
       />
     </div>
@@ -1986,6 +1890,7 @@ defmodule PortalWeb.Policies.Components do
   attr :type, :atom, required: true
   attr :account, :any, default: nil
   attr :providers, :list, default: []
+  attr :disabled_providers, :list, default: []
   attr :x509_auth_provider_id, :string, default: nil
   attr :has_trust_anchors?, :boolean, default: false
   attr :auth_provider_operator, :string, default: "is_in"
@@ -2051,14 +1956,29 @@ defmodule PortalWeb.Policies.Components do
         />
         <div :if={@auth_provider_values != []} class="flex flex-wrap gap-1 mb-2">
           <span
-            :for={p <- Enum.filter(@providers, &(&1.id in @auth_provider_values))}
-            class="inline-flex items-center gap-1 pl-1.5 pr-1 py-0.5 rounded text-[10px] bg-brand-muted text-brand border border-brand/20"
+            :for={
+              label <- auth_provider_labels(@auth_provider_values, @providers, @disabled_providers)
+            }
+            class={[
+              "inline-flex items-center gap-1 pl-1.5 pr-1 py-0.5 rounded text-[10px] border",
+              if(label.status == :active,
+                do: "bg-brand-muted text-brand border-brand/20",
+                else: "bg-warning-light text-warning border-warning/30"
+              )
+            ]}
+            title={label.status != :active && unavailable_auth_provider_hint(label.status)}
+            data-auth-provider-status={label.status}
           >
-            {p.name}
+            <Core.icon
+              :if={label.status != :active}
+              name="ri-error-warning-line"
+              class="w-2.5 h-2.5 shrink-0"
+            />
+            {if label.status == :active, do: label.name, else: unavailable_auth_provider_name(label)}
             <button
               type="button"
               phx-click="toggle_auth_provider_value"
-              phx-value-id={p.id}
+              phx-value-id={label.id}
               class="hover:text-error transition-colors"
             >
               <Core.icon name="ri-close-line" class="w-2.5 h-2.5" />

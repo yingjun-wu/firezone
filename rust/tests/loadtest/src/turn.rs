@@ -22,7 +22,6 @@ use crate::config::MAX_TURN_PAYLOAD_SIZE;
 use crate::util::StreamingStats;
 use crate::{WithSeed, cli};
 use anyhow::{Context as _, ErrorExt as _, Result, anyhow, bail};
-use bufferpool::BufferPool;
 use bytecodec::{DecodeExt as _, EncodeExt as _};
 use clap::Parser;
 use ip_packet::Ecn;
@@ -47,8 +46,13 @@ use stun_codec::{Message, MessageClass, MessageDecoder, MessageEncoder, Transact
 use tokio::time::Instant;
 use url::Url;
 
-/// Size of the per-datagram header: an 8-byte sequence number + 8-byte send timestamp.
-pub const TURN_HEADER_SIZE: usize = 16;
+/// Smallest datagram payload: the relay only forwards WireGuard and STUN, so every payload is a
+/// WireGuard data message (8-byte header + 8-byte sequence number + 8-byte send timestamp, padded
+/// to the 32-byte minimum of a real data message).
+pub const MIN_TURN_PAYLOAD_SIZE: usize = 32;
+
+/// WireGuard data message header: message type 4 and a zero receiver index.
+const WIREGUARD_DATA_HEADER: [u8; 8] = [4, 0, 0, 0, 0, 0, 0, 0];
 
 /// Size of a `ChannelData` header (channel number + length), prepended to every datagram.
 const CHANNEL_DATA_HEADER_SIZE: usize = 4;
@@ -310,11 +314,8 @@ async fn run(config: TestConfig, seed: u64) -> Result<TurnTestSummary> {
     let bind_addr = unspecified_addr(config.server);
     let client = bind_socket(bind_addr).context("Failed to bind client socket")?;
 
-    let frame_size = CHANNEL_DATA_HEADER_SIZE + config.payload_size;
-    let pool = BufferPool::<Vec<u8>>::new(MAX_BATCH * frame_size, "turn-loadtest");
-
     // Create a single authenticated allocation on the client socket; all flows share it.
-    let allocation = allocate(&client, config.server, &config, &pool)
+    let allocation = allocate(&client, config.server, &config)
         .await
         .context("TURN allocation failed")?;
     tracing::info!(relayed = %allocation.relayed_address, "Created TURN allocation");
@@ -327,7 +328,7 @@ async fn run(config: TestConfig, seed: u64) -> Result<TurnTestSummary> {
     for index in 0..config.flows.get() {
         let peer = bind_socket(bind_addr).context("Failed to bind peer socket")?;
 
-        let peer_address = stun_binding(&peer, config.server, &pool)
+        let peer_address = stun_binding(&peer, config.server)
             .await
             .context("STUN binding for peer socket failed")?;
 
@@ -338,12 +339,11 @@ async fn run(config: TestConfig, seed: u64) -> Result<TurnTestSummary> {
             &allocation.credentials,
             channel,
             peer_address,
-            &pool,
         )
         .await
         .context("TURN channel bind failed")?;
 
-        punch(&peer, allocation.relayed_address, &pool)
+        punch(&peer, allocation.relayed_address)
             .await
             .context("Failed to open peer NAT mapping")?;
 
@@ -381,7 +381,7 @@ async fn run(config: TestConfig, seed: u64) -> Result<TurnTestSummary> {
         })
         .collect::<Vec<_>>();
 
-    let send_stats = send(&client, &pool, config.flows, &config, data_start, &counters)
+    let send_stats = send(&client, config.flows, &config, data_start, &counters)
         .await
         .context("Failed while sending datagrams")?;
 
@@ -393,7 +393,7 @@ async fn run(config: TestConfig, seed: u64) -> Result<TurnTestSummary> {
 
     // Clean exit: delete the allocation. Best-effort, as it would otherwise expire
     // on its own and the test has already produced its results.
-    match delete_allocation(&client, config.server, &allocation.credentials, &pool).await {
+    match delete_allocation(&client, config.server, &allocation.credentials).await {
         Ok(()) => tracing::info!("Deleted TURN allocation"),
         Err(error) => tracing::warn!(error = %error, "Failed to delete TURN allocation on exit"),
     }
@@ -421,13 +421,9 @@ struct Flow {
 }
 
 /// Resolve the peer socket's reflexive address via an unauthenticated STUN binding.
-async fn stun_binding(
-    socket: &PerfUdpSocket,
-    server: SocketAddr,
-    pool: &BufferPool<Vec<u8>>,
-) -> Result<SocketAddr> {
+async fn stun_binding(socket: &PerfUdpSocket, server: SocketAddr) -> Result<SocketAddr> {
     let request = Message::new(MessageClass::Request, BINDING, TransactionId::new(random()));
-    let response = request_response(socket, server, request, pool, "Binding").await?;
+    let response = request_response(socket, server, request, "Binding").await?;
 
     let mapped = response
         .get_attribute::<XorMappedAddress>()
@@ -441,11 +437,10 @@ async fn allocate(
     socket: &PerfUdpSocket,
     server: SocketAddr,
     config: &TestConfig,
-    pool: &BufferPool<Vec<u8>>,
 ) -> Result<Allocation> {
     // The initial, unauthenticated request is expected to be rejected with a 401
     // carrying the realm and nonce we then authenticate with.
-    let challenge = request_response(socket, server, allocate_request(), pool, "Allocate").await?;
+    let challenge = request_response(socket, server, allocate_request(), "Allocate").await?;
 
     if challenge.class() == MessageClass::SuccessResponse {
         bail!("relay accepted an unauthenticated allocation; expected a 401 challenge");
@@ -459,7 +454,6 @@ async fn allocate(
         server,
         &mut credentials,
         authenticated_allocate,
-        pool,
         "Allocate",
     )
     .await
@@ -471,7 +465,7 @@ async fn allocate(
                 "Allocation mismatch (437); deleting the existing allocation and retrying"
             );
 
-            delete_allocation(socket, server, &credentials, pool)
+            delete_allocation(socket, server, &credentials)
                 .await
                 .context("Failed to delete the existing allocation after a 437")?;
 
@@ -480,7 +474,6 @@ async fn allocate(
                 server,
                 &mut credentials,
                 authenticated_allocate,
-                pool,
                 "Allocate",
             )
             .await
@@ -507,12 +500,11 @@ async fn channel_bind(
     credentials: &Credentials,
     channel: u16,
     peer: SocketAddr,
-    pool: &BufferPool<Vec<u8>>,
 ) -> Result<()> {
     let mut credentials = credentials.clone();
     let build = |credentials: &Credentials| authenticated_channel_bind(credentials, channel, peer);
 
-    authenticated_request(socket, server, &mut credentials, build, pool, "ChannelBind").await?;
+    authenticated_request(socket, server, &mut credentials, build, "ChannelBind").await?;
 
     Ok(())
 }
@@ -523,7 +515,6 @@ async fn delete_allocation(
     socket: &PerfUdpSocket,
     server: SocketAddr,
     credentials: &Credentials,
-    pool: &BufferPool<Vec<u8>>,
 ) -> Result<()> {
     let mut credentials = credentials.clone();
 
@@ -532,7 +523,6 @@ async fn delete_allocation(
         server,
         &mut credentials,
         authenticated_refresh,
-        pool,
         "Refresh",
     )
     .await?;
@@ -541,15 +531,11 @@ async fn delete_allocation(
 }
 
 /// Send a few probes from the peer to the relayed address to open its NAT mapping.
-async fn punch(
-    socket: &PerfUdpSocket,
-    relayed: SocketAddr,
-    pool: &BufferPool<Vec<u8>>,
-) -> Result<()> {
+async fn punch(socket: &PerfUdpSocket, relayed: SocketAddr) -> Result<()> {
     let probe = [0u8; 8];
 
     for _ in 0..PUNCH_COUNT {
-        send_datagram(socket, relayed, &probe, probe.len(), pool).await?;
+        send_datagram(socket, relayed, &probe, probe.len()).await?;
     }
 
     Ok(())
@@ -581,7 +567,6 @@ struct SendStats {
 /// average matches the target even across timer jitter.
 async fn send(
     socket: &PerfUdpSocket,
-    pool: &BufferPool<Vec<u8>>,
     flows: NonZeroUsize,
     config: &TestConfig,
     data_start: Instant,
@@ -624,7 +609,7 @@ async fn send(
             sequence += 1;
         }
 
-        let packet = pool.pull_initialised(&batch);
+        let packet = bufferpool::Bytes::copied_from(&batch);
         socket
             .send(DatagramOut {
                 src: None,
@@ -716,7 +701,9 @@ async fn receive(
                 };
 
                 for datagram in batch.drain() {
-                    record_datagram(&mut stats, &counters, datagram.packet, payload_size);
+                    for segment in datagram.segments() {
+                        record_datagram(&mut stats, &counters, &datagram[segment], payload_size);
+                    }
                 }
             }
         }
@@ -768,6 +755,7 @@ fn write_frame(batch: &mut Vec<u8>, channel: u16, sequence: u64, payload_size: u
     batch.extend_from_slice(&(payload_size as u16).to_be_bytes());
 
     let payload_start = batch.len();
+    batch.extend_from_slice(&WIREGUARD_DATA_HEADER);
     batch.extend_from_slice(&sequence.to_be_bytes());
     batch.extend_from_slice(&unix_nanos().to_be_bytes());
     batch.resize(payload_start + payload_size, 0); // Pad to the configured payload size.
@@ -775,8 +763,11 @@ fn write_frame(batch: &mut Vec<u8>, channel: u16, sequence: u64, payload_size: u
 
 /// Parse the sequence number and send timestamp from a received payload.
 fn parse_payload(packet: &[u8]) -> Option<(u64, u64)> {
-    let sequence = u64::from_be_bytes(packet.get(0..8)?.try_into().ok()?);
-    let sent_nanos = u64::from_be_bytes(packet.get(8..16)?.try_into().ok()?);
+    if packet.get(0..8)? != WIREGUARD_DATA_HEADER {
+        return None;
+    }
+    let sequence = u64::from_be_bytes(packet.get(8..16)?.try_into().ok()?);
+    let sent_nanos = u64::from_be_bytes(packet.get(16..24)?.try_into().ok()?);
 
     Some((sequence, sent_nanos))
 }
@@ -941,13 +932,12 @@ async fn authenticated_request(
     server: SocketAddr,
     credentials: &mut Credentials,
     build: impl Fn(&Credentials) -> Message<Attribute>,
-    pool: &BufferPool<Vec<u8>>,
     label: &str,
 ) -> Result<Message<Attribute>> {
     let mut refreshed_nonce = false;
 
     loop {
-        let response = request_response(socket, server, build(credentials), pool, label).await?;
+        let response = request_response(socket, server, build(credentials), label).await?;
 
         match outcome(&response)? {
             Outcome::Success => return Ok(response),
@@ -1125,13 +1115,12 @@ async fn request_response(
     socket: &PerfUdpSocket,
     server: SocketAddr,
     request: Message<Attribute>,
-    pool: &BufferPool<Vec<u8>>,
     label: &str,
 ) -> Result<Message<Attribute>> {
     let bytes = encode(request);
 
     for attempt in 1..=MAX_REQUEST_ATTEMPTS {
-        send_datagram(socket, server, &bytes, bytes.len(), pool)
+        send_datagram(socket, server, &bytes, bytes.len())
             .await
             .with_context(|| format!("Failed to send {label} request"))?;
 
@@ -1154,11 +1143,13 @@ async fn recv_response(socket: &PerfUdpSocket, server: SocketAddr) -> Result<Vec
         let mut batch = socket.recv_from().await?;
 
         for datagram in batch.drain() {
-            if datagram.from == server {
-                return Ok(datagram.packet.to_vec());
-            }
+            for segment in datagram.segments() {
+                if datagram.from() == server {
+                    return Ok(datagram[segment].to_vec());
+                }
 
-            tracing::trace!(from = %datagram.from, "Ignoring datagram from unexpected source");
+                tracing::trace!(from = %datagram.from(), "Ignoring datagram from unexpected source");
+            }
         }
     }
 }
@@ -1169,9 +1160,8 @@ async fn send_datagram(
     dst: SocketAddr,
     bytes: &[u8],
     segment_size: usize,
-    pool: &BufferPool<Vec<u8>>,
 ) -> Result<()> {
-    let packet = pool.pull_initialised(bytes);
+    let packet = bufferpool::Bytes::copied_from(bytes);
 
     socket
         .send(DatagramOut {
@@ -1186,7 +1176,7 @@ async fn send_datagram(
 
 /// Bind a GSO-enabled UDP socket, enlarging its buffers on a best-effort basis.
 fn bind_socket(addr: SocketAddr) -> Result<PerfUdpSocket> {
-    let mut socket = socket_factory::udp(addr)?.into_perf()?;
+    let mut socket = socket_factory::udp(addr)?.into_perf();
 
     socket.set_buffer_sizes(
         socket_factory::SEND_BUFFER_SIZE,
@@ -1221,9 +1211,9 @@ fn parse_payload_size(s: &str) -> Result<usize, String> {
         .parse()
         .map_err(|e| format!("invalid payload size: {e}"))?;
 
-    if size < TURN_HEADER_SIZE {
+    if size < MIN_TURN_PAYLOAD_SIZE {
         return Err(format!(
-            "payload size must be at least {TURN_HEADER_SIZE} bytes (sequence header)"
+            "payload size must be at least {MIN_TURN_PAYLOAD_SIZE} bytes (WireGuard data message)"
         ));
     }
     if size > MAX_TURN_PAYLOAD_SIZE {
@@ -1336,7 +1326,7 @@ mod tests {
 
     #[test]
     fn parse_payload_rejects_short_input() {
-        assert!(parse_payload(&[0u8; 8]).is_none());
+        assert!(parse_payload(&WIREGUARD_DATA_HEADER).is_none());
     }
 
     #[test]

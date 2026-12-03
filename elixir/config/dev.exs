@@ -45,6 +45,7 @@ config :portal, Portal.Repo.Web, pgbouncer_db_opts
 config :portal, Portal.Repo.Api, pgbouncer_db_opts
 config :portal, Portal.Repo.Job, pgbouncer_db_opts
 config :portal, Portal.Repo.Poller, direct_db_opts
+config :portal, PortalOps.Repo, Keyword.put(direct_db_opts, :database, direct_db_opts[:database] <> "_ops")
 
 # Poll fast locally so live updates and change logs appear without a wait
 config :portal, Portal.ChangeLogs.Consumer,
@@ -93,9 +94,27 @@ posture_sync_dev_crontab =
         {schedule, Portal.Iru.Scheduler},
         {schedule, Portal.Defender.Scheduler},
         {schedule, Portal.Santa.Scheduler},
-        {schedule, Portal.SentinelOne.Scheduler}
+        {schedule, Portal.SentinelOne.Scheduler},
+        {schedule, Portal.Sophos.Scheduler}
       ]
   end
+
+# Log PostHog events instead of sending them, e.g. POSTHOG_DEV_SINK=true.
+posthog_dev_sink? = System.get_env("POSTHOG_DEV_SINK") in ~w[1 true]
+
+if posthog_dev_sink? do
+  config :portal, Portal.Analytics.PostHog,
+    enabled: true,
+    host: "https://posthog.invalid",
+    project_api_key: "phc_dev",
+    web_external_url: "https://localhost:#{web_port}",
+    req_opts: [plug: Portal.Dev.PostHogSink, retry: false]
+end
+
+product_analytics_dev_crontab =
+  if posthog_dev_sink?,
+    do: [{worker_dev_schedule, Portal.Workers.ProductAnalyticsSnapshot}],
+    else: []
 
 # Oban has its own config validation that prevents overriding config in runtime.exs,
 # so we explicitly set the config in dev.exs, test.exs, and runtime.exs (for prod) only.
@@ -153,11 +172,13 @@ config :portal, Oban,
        {worker_dev_schedule, Portal.Workers.DeleteExpiredOneTimePasscodes},
        {worker_dev_schedule, Portal.Workers.DeleteExpiredPortalSessions},
        {worker_dev_schedule, Portal.Workers.PartitionLogTables},
-       {worker_dev_schedule, Portal.Workers.SweepAccountDeletions}
-     ] ++ posture_sync_dev_crontab}
+       {worker_dev_schedule, Portal.Workers.SweepAccountDeletions},
+       {worker_dev_schedule, Portal.Workers.ProvisionMissingDeviceCAs}
+     ] ++ posture_sync_dev_crontab ++ product_analytics_dev_crontab}
   ],
   queues: [
     default: 10,
+    device_ca: 2,
     crl_scheduler: 1,
     crl_sync: 5,
     ocsp_scheduler: 1,
@@ -176,6 +197,8 @@ config :portal, Oban,
     santa_sync: 5,
     sentinelone_scheduler: 1,
     sentinelone_sync: 5,
+    sophos_scheduler: 1,
+    sophos_sync: 5,
     google_scheduler: 1,
     google_sync: 5,
     google_subscriptions: 1,
@@ -272,7 +295,7 @@ config :phoenix_live_reload, :dirs, [File.cwd!()]
 config :portal, PortalWeb.Plugs.PutSecurityHeaders,
   csp_policy: [
     "default-src 'self' https://firezone.statuspage.io",
-    "img-src 'self' data: https://www.gravatar.com https://www.firezone.dev https://firezone.statuspage.io",
+    "img-src 'self' data: https://www.firezone.dev https://firezone.statuspage.io",
     "style-src 'self'",
     "script-src 'self' 'nonce-${nonce}' https://cdn.tailwindcss.com/",
     "object-src 'none'",
@@ -281,7 +304,7 @@ config :portal, PortalWeb.Plugs.PutSecurityHeaders,
   ],
   live_reload_frame_csp_policy: [
     "default-src 'self' https://firezone.statuspage.io",
-    "img-src 'self' data: https://www.gravatar.com https://www.firezone.dev https://firezone.statuspage.io",
+    "img-src 'self' data: https://www.firezone.dev https://firezone.statuspage.io",
     "style-src 'self' 'unsafe-inline'",
     "script-src 'self' 'unsafe-inline' https://cdn.tailwindcss.com/",
     "connect-src 'self' ws: wss:",
@@ -390,16 +413,3 @@ config :sentry,
   environment_name: :dev
 
 config :portal, Portal.Telemetry, metrics_debug: false
-
-if otlp_endpoint = System.get_env("OTLP_ENDPOINT") do
-  config :opentelemetry_experimental,
-    readers: [
-      %{
-        module: :otel_metric_reader,
-        config: %{
-          export_interval_ms: 30_000,
-          exporter: {:otel_exporter_metrics_otlp, %{endpoints: [otlp_endpoint]}}
-        }
-      }
-    ]
-end

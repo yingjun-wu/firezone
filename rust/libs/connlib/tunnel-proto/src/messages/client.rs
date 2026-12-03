@@ -1,15 +1,16 @@
 //! Client related messages that are needed within connlib
 
 use crate::messages::{
-    Filter, FlowLogsConfig, IceCredentials, IceRole, IngestToken, Interface, Key, Relay,
-    RelaysPresence, SecretKey, SnownetCapabilities, WarnOnInvalidFilter,
+    Filter, FlowLogsConfig, IceCredentials, IceRole, IngestToken, Interface, Key, MetricsConfig,
+    Relay, RelaysPresence, SecretKey, SnownetCapabilities, WarnOnInvalidFilter,
 };
-use connlib_model::{ClientId, GatewayId, IceCandidate, IpStack, ResourceId, Site, SiteId};
+use connlib_model::{
+    ClientId, GatewayId, IceCandidate, IpStack, RelayId, ResourceId, Site, SiteId,
+};
 use ip_network::IpNetwork;
 use serde::{Deserialize, Serialize};
-use serde_with::{DurationSeconds, VecSkipError, serde_as};
+use serde_with::{VecSkipError, serde_as};
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::time::Duration;
 
 pub use crate::messages::Authorization;
 
@@ -27,7 +28,6 @@ pub struct ResourceDescriptionDns {
     pub name: String,
 
     pub address_description: Option<String>,
-    #[serde(rename = "gateway_groups", alias = "sites")]
     pub sites: Vec<Site>,
 
     /// The IP stack supported by this resource.
@@ -53,7 +53,6 @@ pub struct ResourceDescriptionCidr {
     pub name: String,
 
     pub address_description: Option<String>,
-    #[serde(rename = "gateway_groups", alias = "sites")]
     pub sites: Vec<Site>,
 
     #[serde_as(as = "VecSkipError<_, WarnOnInvalidFilter>")]
@@ -90,7 +89,6 @@ pub struct ResourceDescriptionInternet {
     /// Resource's id.
     pub id: ResourceId,
     /// Sites for the internet resource
-    #[serde(rename = "gateway_groups", alias = "sites")]
     pub sites: Vec<Site>,
 }
 
@@ -108,13 +106,10 @@ pub enum ResourceDescription {
 #[derive(Debug, Deserialize)]
 pub struct InitClient {
     pub interface: Interface,
-    #[serde(default)]
     pub resources: Vec<ResourceDescription>,
-    #[serde(default)]
     pub relays: Vec<Relay>,
     /// Currently-valid inbound client-to-client authorizations, used to
     /// resync on (re)connect.
-    #[serde(default)]
     pub authorizations: Vec<Authorization>,
     pub flow_logs: FlowLogsConfig,
     pub account_slug: String,
@@ -133,13 +128,12 @@ pub struct AuthorizationCreated {
     pub gateway_public_key: Key,
     pub gateway_ipv4: Ipv4Addr,
     pub gateway_ipv6: Ipv6Addr,
-    #[serde(rename = "gateway_group_id", alias = "site_id")]
     pub site_id: SiteId,
     pub preshared_key: SecretKey,
     pub client_ice_credentials: IceCredentials,
     pub gateway_ice_credentials: IceCredentials,
-    #[serde(default)]
-    pub use_iceless: bool,
+    #[serde(rename = "use_iceless")]
+    pub use_frostlink: bool,
 
     /// The initiator-side ingest token for this flow's logs.
     pub flow_logs_ingest_token: IngestToken,
@@ -162,6 +156,7 @@ pub struct AuthorizationCreationFailed {
 pub struct ClientDeviceAccessAuthorized {
     pub client_id: ClientId,
     pub client_name: String,
+    pub client_slug: String,
     pub client_public_key: Key,
     pub client_ipv4: Ipv4Addr,
     pub client_ipv6: Ipv6Addr,
@@ -169,8 +164,8 @@ pub struct ClientDeviceAccessAuthorized {
     pub local_ice_credentials: IceCredentials,
     pub remote_ice_credentials: IceCredentials,
     pub ice_role: IceRole,
-    #[serde(default)]
-    pub use_iceless: bool,
+    #[serde(rename = "use_iceless")]
+    pub use_frostlink: bool,
 
     /// The pool the portal picked for the flow we asked about. `None` on the
     /// receiving side.
@@ -182,11 +177,10 @@ pub struct ClientDeviceAccessAuthorized {
     #[serde(default)]
     pub resource: Option<AuthorizedResource>,
 
-    /// When the authorization expires, as a unix timestamp. `None` when it
+    /// When the authorization expires. `None` when it
     /// never expires or on the initiating side.
-    #[serde_as(as = "Option<DurationSeconds<u64>>")]
-    #[serde(default)]
-    pub expires_at: Option<Duration>,
+    #[serde(default, with = "jiff::fmt::serde::timestamp::second::optional")]
+    pub expires_at: Option<jiff::Timestamp>,
 
     /// This device's ingest token: the initiator token on the initiating side,
     /// the responder token on the receiving side.
@@ -216,8 +210,8 @@ pub struct ResourceAuthorization {
     /// send to us through this resource.
     pub filters: Vec<Filter>,
 
-    /// When the authorization expires, measured from the unix epoch.
-    pub expires_at: Option<Duration>,
+    /// When the authorization expires.
+    pub expires_at: Option<jiff::Timestamp>,
 }
 
 /// Sent by the portal when a resource's filters change while access remains
@@ -240,14 +234,20 @@ pub struct ClientRejectAccess {
     pub resource_id: ResourceId,
 }
 
-/// OBSOLETE - safe to remove this when <https://github.com/firezone/firezone/pull/13714> is deployed to production.
-#[serde_as]
+/// Sent by the portal when a peer we hold an authorization with reconnected with a new
+/// public key, e.g. after a crash that sent no `goodbye`.
 #[derive(Debug, Deserialize, Clone)]
-pub struct ClientAccessAuthorizationExpiryUpdated {
-    pub client_id: ClientId,
-    pub resource_id: ResourceId,
-    #[serde_as(as = "DurationSeconds<u64>")]
-    pub expires_at: Duration,
+pub struct PublicKeyChanged {
+    #[serde(flatten)]
+    pub peer: Peer,
+    pub public_key: Key,
+}
+
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum Peer {
+    Client { client_id: ClientId },
+    Gateway { gateway_id: GatewayId },
 }
 
 /// Portal's denial of a device access request.
@@ -284,6 +284,24 @@ pub struct DeviceDomainResolutionFailed {
     pub reason: FailReason,
 }
 
+/// Portal's answer to a PTR query in the device domain.
+#[derive(Debug, Deserialize, Clone)]
+pub struct DeviceDomainBrowsed {
+    pub domain: String,
+    pub names: Vec<String>,
+    /// How long, in seconds, the answer may be cached.
+    pub ttl: u32,
+    /// How many names there are in all, more than `names` holds if the portal capped them.
+    pub total: usize,
+}
+
+/// Portal's response when a PTR query in the device domain cannot be answered.
+#[derive(Debug, Deserialize, Clone)]
+pub struct DeviceDomainBrowseFailed {
+    pub domain: String,
+    pub reason: FailReason,
+}
+
 #[derive(Debug, Deserialize, Clone)]
 #[serde(rename_all = "snake_case")]
 pub enum FailReason {
@@ -295,6 +313,7 @@ pub enum FailReason {
     AmbiguousAddress,
     MissingAddress,
     InvalidAddress,
+    NotADevice,
     #[serde(other)]
     Unknown,
 }
@@ -322,11 +341,7 @@ pub enum IngressMessages {
     ResourceCreatedOrUpdated(ResourceDescription),
     ResourceDeleted(ResourceId),
 
-    // Backwards compatibility prior to client <> client feature.
-    #[serde(alias = "ice_candidates")]
     GatewayIceCandidates(GatewayIceCandidates),
-    // Backwards compatibility prior to client <> client feature.
-    #[serde(alias = "invalidate_ice_candidates")]
     InvalidateGatewayIceCandidates(GatewayIceCandidates),
 
     ClientIceCandidates(ClientIceCandidates),
@@ -345,6 +360,8 @@ pub enum IngressMessages {
 
     DeviceDomainResolved(DeviceDomainResolved),
     DeviceDomainResolutionFailed(DeviceDomainResolutionFailed),
+    DeviceDomainBrowsed(DeviceDomainBrowsed),
+    DeviceDomainBrowseFailed(DeviceDomainBrowseFailed),
 
     /// A resource's filters have changed while at least one authorization
     /// referencing it remains active.
@@ -353,8 +370,9 @@ pub enum IngressMessages {
     /// A previously-authorized peer-to-peer access has been revoked.
     RejectAccess(ClientRejectAccess),
 
-    /// OBSOLETE - safe to remove this when <https://github.com/firezone/firezone/pull/13714> is deployed to production.
-    AccessAuthorizationExpiryUpdated(ClientAccessAuthorizationExpiryUpdated),
+    PublicKeyChanged(PublicKeyChanged),
+
+    MetricsConfig(MetricsConfig),
 }
 
 #[serde_with::serde_as]
@@ -402,7 +420,12 @@ pub enum EgressMessages {
     ResolveDeviceDomain {
         domain: String,
     },
-    NoRelays {},
+    BrowseDeviceDomain {
+        domain: String,
+    },
+    NoRelays {
+        excluded_relay_ids: Vec<RelayId>,
+    },
     NewGatewayIceCandidates(GatewayIceCandidates),
     InvalidateGatewayIceCandidates(GatewayIceCandidates),
     NewClientIceCandidates(ClientIceCandidates),
@@ -418,6 +441,9 @@ mod tests {
     fn can_deserialize_init_with_flow_logs_config() {
         let init = r#"{
             "interface": { "ipv4": "100.64.0.1", "ipv6": "fd00:2021:1111::1" },
+            "resources": [],
+            "relays": [],
+            "authorizations": [],
             "account_slug": "acme",
             "actor_name": "Jane Doe",
             "flow_logs": {
@@ -436,9 +462,26 @@ mod tests {
     }
 
     #[test]
+    fn can_deserialize_metrics_config_message_without_endpoint_and_token() {
+        let json = r#"{"event":"metrics_config","payload":{"endpoint":null,"token":null,"export_interval_secs":60,"patterns":[]}}"#;
+
+        let message = serde_json::from_str::<IngressMessages>(json).unwrap();
+
+        let IngressMessages::MetricsConfig(config) = message else {
+            panic!("expected MetricsConfig");
+        };
+        assert!(config.endpoint.is_none());
+        assert!(config.token.is_none());
+        assert!(config.patterns.is_empty());
+    }
+
+    #[test]
     fn can_deserialize_init_with_account_slug() {
         let init = r#"{
             "interface": { "ipv4": "100.64.0.1", "ipv6": "fd00:2021:1111::1" },
+            "resources": [],
+            "relays": [],
+            "authorizations": [],
             "account_slug": "acme",
             "actor_name": "Jane Doe",
             "flow_logs": {
@@ -457,6 +500,9 @@ mod tests {
     fn init_without_account_slug_is_rejected() {
         let init = r#"{
             "interface": { "ipv4": "100.64.0.1", "ipv6": "fd00:2021:1111::1" },
+            "resources": [],
+            "relays": [],
+            "authorizations": [],
             "actor_name": "Jane Doe",
             "flow_logs": {
                 "api_url": "https://flow-api.firezone.dev",
@@ -472,6 +518,9 @@ mod tests {
     fn can_deserialize_init_with_actor_name() {
         let init = r#"{
             "interface": { "ipv4": "100.64.0.1", "ipv6": "fd00:2021:1111::1" },
+            "resources": [],
+            "relays": [],
+            "authorizations": [],
             "account_slug": "acme",
             "actor_name": "Jane Doe",
             "flow_logs": {
@@ -490,6 +539,9 @@ mod tests {
     fn init_without_actor_name_is_rejected() {
         let init = r#"{
             "interface": { "ipv4": "100.64.0.1", "ipv6": "fd00:2021:1111::1" },
+            "resources": [],
+            "relays": [],
+            "authorizations": [],
             "account_slug": "acme",
             "flow_logs": {
                 "api_url": "https://flow-api.firezone.dev",
@@ -505,6 +557,9 @@ mod tests {
     fn init_without_flow_logs_config_is_rejected() {
         let init = r#"{
             "interface": { "ipv4": "100.64.0.1", "ipv6": "fd00:2021:1111::1" },
+            "resources": [],
+            "relays": [],
+            "authorizations": [],
             "account_slug": "acme",
             "actor_name": "Jane Doe"
         }"#;
@@ -521,7 +576,7 @@ mod tests {
                 "name": "172.172.0.0/16",
                 "address": "172.172.0.0/16",
                 "address_description": "cidr resource",
-                "gateway_groups": [{"name": "test", "id": "bf56f32d-7b2c-4f5d-a784-788977d014a4"}]
+                "sites": [{"name": "test", "id": "bf56f32d-7b2c-4f5d-a784-788977d014a4"}]
             },
             {
                 "id": "03000143-e25e-45c7-aafb-144990e57dcd",
@@ -535,7 +590,7 @@ mod tests {
                 "id": "1106047c-cd5d-4151-b679-96b93da7383b",
                 "type": "internet",
                 "name": "Internet Resource",
-                "gateway_groups": [{"name": "test", "id": "eb94482a-94f4-47cb-8127-14fb3afa5516"}],
+                "sites": [{"name": "test", "id": "eb94482a-94f4-47cb-8127-14fb3afa5516"}],
                 "not": "relevant",
                 "some_other": [
                     "field"
@@ -555,7 +610,7 @@ mod tests {
                 "name": "172.172.0.0/16",
                 "address": "172.172.0.0/16",
                 "address_description": "cidr resource",
-                "gateway_groups": [{"name": "test", "id": "bf56f32d-7b2c-4f5d-a784-788977d014a4"}]
+                "sites": [{"name": "test", "id": "bf56f32d-7b2c-4f5d-a784-788977d014a4"}]
             },
             {
                 "id": "03000143-e25e-45c7-aafb-144990e57dcd",
@@ -569,7 +624,7 @@ mod tests {
                 "id": "1106047c-cd5d-4151-b679-96b93da7383b",
                 "type": "internet",
                 "name": "Internet Resource",
-                "gateway_groups": [{"name": "test", "id": "eb94482a-94f4-47cb-8127-14fb3afa5516"}],
+                "sites": [{"name": "test", "id": "eb94482a-94f4-47cb-8127-14fb3afa5516"}],
                 "not": "relevant",
                 "some_other": [
                     "field"
@@ -584,8 +639,8 @@ mod tests {
     }
 
     #[test]
-    fn can_deserialize_ice_candidates_message() {
-        let json = r#"{"topic":"client","event":"ice_candidates","payload":{"gateway_id":"b3d34a15-55ab-40df-994b-a838e75d65d7","candidates":["candidate:7031633958891736544 1 udp 50331391 35.244.108.190 53909 typ relay"]},"ref":6}"#;
+    fn can_deserialize_gateway_ice_candidates_message() {
+        let json = r#"{"event":"gateway_ice_candidates","payload":{"gateway_id":"b3d34a15-55ab-40df-994b-a838e75d65d7","candidates":["candidate:7031633958891736544 1 udp 50331391 35.244.108.190 53909 typ relay"]}}"#;
 
         let message = serde_json::from_str::<IngressMessages>(json).unwrap();
 
@@ -593,8 +648,8 @@ mod tests {
     }
 
     #[test]
-    fn can_deserialize_invalidate_ice_candidates_message() {
-        let json = r#"{"event":"invalidate_ice_candidates","ref":null,"topic":"client","payload":{"candidates":["candidate:7854631899965427361 1 udp 1694498559 172.28.0.100 47717 typ srflx"],"gateway_id":"2b1524e6-239e-4570-bc73-70a188e12101"}}"#;
+    fn can_deserialize_invalidate_gateway_ice_candidates_message() {
+        let json = r#"{"event":"invalidate_gateway_ice_candidates","payload":{"candidates":["candidate:7854631899965427361 1 udp 1694498559 172.28.0.100 47717 typ srflx"],"gateway_id":"2b1524e6-239e-4570-bc73-70a188e12101"}}"#;
 
         let message = serde_json::from_str::<IngressMessages>(json).unwrap();
 
@@ -608,7 +663,7 @@ mod tests {
     fn can_deserialize_authorization_created() {
         let token = flow_tracker::TEST_INGEST_TOKEN;
         let json = format!(
-            r#"{{"event":"authorization_created","ref":null,"topic":"client","payload":{{"gateway_group_id":"ef42a07f-87d0-40da-baa7-e881e619ea1c","gateway_id":"d263d490-a0bb-452a-8990-01d27a1f1144","resource_id":"733e8d14-c18d-4931-af30-3639fa09c0c0","preshared_key":"anX2T9RH9mimT5Xd5+HqNGV0bfCodWDHQch1DLiFNls=","client_ice_credentials":{{"username":"resc","password":"rqi3ibvfikfaxj3wgp7muh"}},"gateway_ice_credentials":{{"username":"jbi4","password":"a6oeevhlutevykcifd5r2a"}},"gateway_public_key":"uMBCkAxTewfSgypIyxdQ18uCi84HLtKmQJy0wvQrYWY=","gateway_ipv4":"100.72.145.83","gateway_ipv6":"fd00:2021:1111::5:bcfd","flow_logs_ingest_token":"{token}"}}}}"#
+            r#"{{"event":"authorization_created","payload":{{"site_id":"ef42a07f-87d0-40da-baa7-e881e619ea1c","gateway_id":"d263d490-a0bb-452a-8990-01d27a1f1144","resource_id":"733e8d14-c18d-4931-af30-3639fa09c0c0","preshared_key":"anX2T9RH9mimT5Xd5+HqNGV0bfCodWDHQch1DLiFNls=","client_ice_credentials":{{"username":"resc","password":"rqi3ibvfikfaxj3wgp7muh"}},"gateway_ice_credentials":{{"username":"jbi4","password":"a6oeevhlutevykcifd5r2a"}},"gateway_public_key":"uMBCkAxTewfSgypIyxdQ18uCi84HLtKmQJy0wvQrYWY=","gateway_ipv4":"100.72.145.83","gateway_ipv6":"fd00:2021:1111::5:bcfd","use_iceless":false,"flow_logs_ingest_token":"{token}"}}}}"#
         );
 
         let message = serde_json::from_str::<IngressMessages>(&json).unwrap();
@@ -616,15 +671,14 @@ mod tests {
         let IngressMessages::AuthorizationCreated(flow) = message else {
             panic!("expected AuthorizationCreated");
         };
-        // Old portals don't send the flag; default is `false`.
-        assert!(!flow.use_iceless);
+        assert!(!flow.use_frostlink);
     }
 
     #[test]
-    fn authorization_created_picks_up_use_iceless() {
+    fn authorization_created_picks_up_use_frostlink() {
         let token = flow_tracker::TEST_INGEST_TOKEN;
         let json = format!(
-            r#"{{"event":"authorization_created","ref":null,"topic":"client","payload":{{"gateway_group_id":"ef42a07f-87d0-40da-baa7-e881e619ea1c","gateway_id":"d263d490-a0bb-452a-8990-01d27a1f1144","resource_id":"733e8d14-c18d-4931-af30-3639fa09c0c0","preshared_key":"anX2T9RH9mimT5Xd5+HqNGV0bfCodWDHQch1DLiFNls=","client_ice_credentials":{{"username":"resc","password":"rqi3ibvfikfaxj3wgp7muh"}},"gateway_ice_credentials":{{"username":"jbi4","password":"a6oeevhlutevykcifd5r2a"}},"gateway_public_key":"uMBCkAxTewfSgypIyxdQ18uCi84HLtKmQJy0wvQrYWY=","gateway_ipv4":"100.72.145.83","gateway_ipv6":"fd00:2021:1111::5:bcfd","use_iceless":true,"flow_logs_ingest_token":"{token}"}}}}"#
+            r#"{{"event":"authorization_created","payload":{{"site_id":"ef42a07f-87d0-40da-baa7-e881e619ea1c","gateway_id":"d263d490-a0bb-452a-8990-01d27a1f1144","resource_id":"733e8d14-c18d-4931-af30-3639fa09c0c0","preshared_key":"anX2T9RH9mimT5Xd5+HqNGV0bfCodWDHQch1DLiFNls=","client_ice_credentials":{{"username":"resc","password":"rqi3ibvfikfaxj3wgp7muh"}},"gateway_ice_credentials":{{"username":"jbi4","password":"a6oeevhlutevykcifd5r2a"}},"gateway_public_key":"uMBCkAxTewfSgypIyxdQ18uCi84HLtKmQJy0wvQrYWY=","gateway_ipv4":"100.72.145.83","gateway_ipv6":"fd00:2021:1111::5:bcfd","use_iceless":true,"flow_logs_ingest_token":"{token}"}}}}"#
         );
 
         let message = serde_json::from_str::<IngressMessages>(&json).unwrap();
@@ -632,12 +686,12 @@ mod tests {
         let IngressMessages::AuthorizationCreated(flow) = message else {
             panic!("expected AuthorizationCreated");
         };
-        assert!(flow.use_iceless);
+        assert!(flow.use_frostlink);
     }
 
     #[test]
     fn authorization_created_requires_ingest_token() {
-        let json = r#"{"event":"authorization_created","ref":null,"topic":"client","payload":{"gateway_group_id":"ef42a07f-87d0-40da-baa7-e881e619ea1c","gateway_id":"d263d490-a0bb-452a-8990-01d27a1f1144","resource_id":"733e8d14-c18d-4931-af30-3639fa09c0c0","preshared_key":"anX2T9RH9mimT5Xd5+HqNGV0bfCodWDHQch1DLiFNls=","client_ice_credentials":{"username":"resc","password":"rqi3ibvfikfaxj3wgp7muh"},"gateway_ice_credentials":{"username":"jbi4","password":"a6oeevhlutevykcifd5r2a"},"gateway_public_key":"uMBCkAxTewfSgypIyxdQ18uCi84HLtKmQJy0wvQrYWY=","gateway_ipv4":"100.72.145.83","gateway_ipv6":"fd00:2021:1111::5:bcfd"}}"#;
+        let json = r#"{"event":"authorization_created","payload":{"site_id":"ef42a07f-87d0-40da-baa7-e881e619ea1c","gateway_id":"d263d490-a0bb-452a-8990-01d27a1f1144","resource_id":"733e8d14-c18d-4931-af30-3639fa09c0c0","preshared_key":"anX2T9RH9mimT5Xd5+HqNGV0bfCodWDHQch1DLiFNls=","client_ice_credentials":{"username":"resc","password":"rqi3ibvfikfaxj3wgp7muh"},"gateway_ice_credentials":{"username":"jbi4","password":"a6oeevhlutevykcifd5r2a"},"gateway_public_key":"uMBCkAxTewfSgypIyxdQ18uCi84HLtKmQJy0wvQrYWY=","gateway_ipv4":"100.72.145.83","gateway_ipv6":"fd00:2021:1111::5:bcfd","use_iceless":false}}"#;
 
         serde_json::from_str::<IngressMessages>(json).unwrap_err();
     }
@@ -646,7 +700,7 @@ mod tests {
     fn authorization_created_carries_ingest_token() {
         let token = flow_tracker::TEST_INGEST_TOKEN;
         let json = format!(
-            r#"{{"event":"authorization_created","ref":null,"topic":"client","payload":{{"gateway_group_id":"ef42a07f-87d0-40da-baa7-e881e619ea1c","gateway_id":"d263d490-a0bb-452a-8990-01d27a1f1144","resource_id":"733e8d14-c18d-4931-af30-3639fa09c0c0","preshared_key":"anX2T9RH9mimT5Xd5+HqNGV0bfCodWDHQch1DLiFNls=","client_ice_credentials":{{"username":"resc","password":"rqi3ibvfikfaxj3wgp7muh"}},"gateway_ice_credentials":{{"username":"jbi4","password":"a6oeevhlutevykcifd5r2a"}},"gateway_public_key":"uMBCkAxTewfSgypIyxdQ18uCi84HLtKmQJy0wvQrYWY=","gateway_ipv4":"100.72.145.83","gateway_ipv6":"fd00:2021:1111::5:bcfd","flow_logs_ingest_token":"{token}"}}}}"#
+            r#"{{"event":"authorization_created","payload":{{"site_id":"ef42a07f-87d0-40da-baa7-e881e619ea1c","gateway_id":"d263d490-a0bb-452a-8990-01d27a1f1144","resource_id":"733e8d14-c18d-4931-af30-3639fa09c0c0","preshared_key":"anX2T9RH9mimT5Xd5+HqNGV0bfCodWDHQch1DLiFNls=","client_ice_credentials":{{"username":"resc","password":"rqi3ibvfikfaxj3wgp7muh"}},"gateway_ice_credentials":{{"username":"jbi4","password":"a6oeevhlutevykcifd5r2a"}},"gateway_public_key":"uMBCkAxTewfSgypIyxdQ18uCi84HLtKmQJy0wvQrYWY=","gateway_ipv4":"100.72.145.83","gateway_ipv6":"fd00:2021:1111::5:bcfd","use_iceless":false,"flow_logs_ingest_token":"{token}"}}}}"#
         );
 
         let message = serde_json::from_str::<IngressMessages>(&json).unwrap();
@@ -661,7 +715,7 @@ mod tests {
     fn client_device_access_authorized_carries_ingest_token() {
         let token = flow_tracker::TEST_INGEST_TOKEN;
         let json = format!(
-            r#"{{"event":"client_device_access_authorized","ref":null,"topic":"client","payload":{{"client_id":"d263d490-a0bb-452a-8990-01d27a1f1144","client_name":"Test Device","client_public_key":"uMBCkAxTewfSgypIyxdQ18uCi84HLtKmQJy0wvQrYWY=","client_ipv4":"100.72.145.83","client_ipv6":"fd00:2021:1111::5:bcfd","preshared_key":"anX2T9RH9mimT5Xd5+HqNGV0bfCodWDHQch1DLiFNls=","local_ice_credentials":{{"username":"resc","password":"rqi3ibvfikfaxj3wgp7muh"}},"remote_ice_credentials":{{"username":"jbi4","password":"a6oeevhlutevykcifd5r2a"}},"ice_role":"controlled","resource":{{"id":"733e8d14-c18d-4931-af30-3639fa09c0c0","filters":[]}},"expires_at":1729813989,"flow_logs_ingest_token":"{token}"}}}}"#
+            r#"{{"event":"client_device_access_authorized","payload":{{"client_id":"d263d490-a0bb-452a-8990-01d27a1f1144","client_name":"Test Device","client_slug":"test-device","client_public_key":"uMBCkAxTewfSgypIyxdQ18uCi84HLtKmQJy0wvQrYWY=","client_ipv4":"100.72.145.83","client_ipv6":"fd00:2021:1111::5:bcfd","preshared_key":"anX2T9RH9mimT5Xd5+HqNGV0bfCodWDHQch1DLiFNls=","local_ice_credentials":{{"username":"resc","password":"rqi3ibvfikfaxj3wgp7muh"}},"remote_ice_credentials":{{"username":"jbi4","password":"a6oeevhlutevykcifd5r2a"}},"ice_role":"controlled","use_iceless":false,"resource":{{"id":"733e8d14-c18d-4931-af30-3639fa09c0c0","filters":[]}},"expires_at":1729813989,"flow_logs_ingest_token":"{token}"}}}}"#
         );
 
         let message = serde_json::from_str::<IngressMessages>(&json).unwrap();
@@ -670,7 +724,11 @@ mod tests {
             panic!("expected ClientDeviceAccessAuthorized");
         };
         assert_eq!(authorized.flow_logs_ingest_token.as_str(), token);
-        assert_eq!(authorized.expires_at, Some(Duration::from_secs(1729813989)));
+        assert_eq!(authorized.client_slug, "test-device");
+        assert_eq!(
+            authorized.expires_at,
+            Some(jiff::Timestamp::constant(1729813989, 0))
+        );
         assert_eq!(
             authorized.resource,
             Some(AuthorizedResource {
@@ -685,17 +743,10 @@ mod tests {
         let json = r#"
         {
             "event": "config_changed",
-            "ref": null,
-            "topic": "client",
             "payload": {
               "interface": {
                 "ipv6": "fd00:2021:1111::e:65ea",
-                "upstream_dns": [
-                  {
-                    "protocol": "ip_port",
-                    "address": "1.1.1.1:53"
-                  }
-                ],
+                "upstream_do53": [{ "ip": "1.1.1.1" }],
                 "ipv4": "100.67.138.25"
               }
             }
@@ -714,18 +765,19 @@ mod tests {
             "payload": {
                 "interface": {
                     "ipv4": "100.72.112.111",
-                    "ipv6": "fd00:2021:1111::13:efb9",
-                    "upstream_dns": []
+                    "ipv6": "fd00:2021:1111::13:efb9"
                 },
                 "account_slug": "acme",
                 "actor_name": "Jane Doe",
+                "relays": [],
+                "authorizations": [],
                 "resources": [
                     {
                         "address": "172.172.0.0/16",
                         "id": "73037362-715d-4a83-a749-f18eadd970e6",
                         "name": "172.172.0.0/16",
                         "address_description": "cidr resource",
-                        "gateway_groups": [{"name": "test", "id": "bf56f32d-7b2c-4f5d-a784-788977d014a4"}],
+                        "sites": [{"name": "test", "id": "bf56f32d-7b2c-4f5d-a784-788977d014a4"}],
                         "type": "cidr"
                     },
                     {
@@ -743,14 +795,14 @@ mod tests {
                         "ipv6": "fd00:2021:1111::e:7758",
                         "name": "gitlab.mycorp.com",
                         "address_description": "dns resource",
-                        "gateway_groups": [{"name": "test", "id": "bf56f32d-7b2c-4f5d-a784-788977d014a4"}],
+                        "sites": [{"name": "test", "id": "bf56f32d-7b2c-4f5d-a784-788977d014a4"}],
                         "type": "dns"
                     },
                     {
                         "address": "github.mycorp.com",
                         "id": "03000143-e25e-45c7-aafb-144990e57dce",
                         "name": "github.mycorp.com",
-                        "gateway_groups": [{"name": "test", "id": "bf56f32d-7b2c-4f5d-a784-788977d014a4"}],
+                        "sites": [{"name": "test", "id": "bf56f32d-7b2c-4f5d-a784-788977d014a4"}],
                         "type": "dns"
                     }
                 ],
@@ -759,9 +811,7 @@ mod tests {
                     "upload_interval_secs": 60,
                     "upload_batch_size": 1000
                 }
-            },
-            "ref": null,
-            "topic": "client"
+            }
         }"#;
 
         let message = serde_json::from_str::<IngressMessages>(json).unwrap();
@@ -776,11 +826,12 @@ mod tests {
             "payload": {
                 "interface": {
                     "ipv4": "100.72.112.111",
-                    "ipv6": "fd00:2021:1111::13:efb9",
-                    "upstream_dns": []
+                    "ipv6": "fd00:2021:1111::13:efb9"
                 },
                 "account_slug": "acme",
                 "actor_name": "Jane Doe",
+                "relays": [],
+                "authorizations": [],
                 "resources": [
                     {
                         "address_foobar": "172.172.0.0/16",
@@ -799,7 +850,7 @@ mod tests {
                         "address": "github.mycorp.com",
                         "id": "03000143-e25e-45c7-aafb-144990e57dce",
                         "name": "github.mycorp.com",
-                        "gateway_groups": [{"name": "test", "id": "bf56f32d-7b2c-4f5d-a784-788977d014a4"}],
+                        "sites": [{"name": "test", "id": "bf56f32d-7b2c-4f5d-a784-788977d014a4"}],
                         "type": "dns"
                     }
                 ],
@@ -808,9 +859,7 @@ mod tests {
                     "upload_interval_secs": 60,
                     "upload_batch_size": 1000
                 }
-            },
-            "ref": null,
-            "topic": "client"
+            }
         }"#;
 
         let message = serde_json::from_str::<IngressMessages>(json).unwrap();
@@ -823,8 +872,6 @@ mod tests {
         let json = r#"
             {
                 "event": "relays_presence",
-                "ref": null,
-                "topic": "client",
                 "payload": {
                     "disconnected_ids": [
                         "e95f9517-2152-4677-a16a-fbb2687050a3",
@@ -851,7 +898,7 @@ mod tests {
 
     #[test]
     fn can_deserialize_unknown_authorization_creation_failed_err() {
-        let json = r#"{"event":"authorization_creation_failed","ref":null,"topic":"client","payload":{"resource_id":"f16ecfa0-a94f-4bfd-a2ef-1cc1f2ef3da3","reason":"foobar"}}"#;
+        let json = r#"{"event":"authorization_creation_failed","payload":{"resource_id":"f16ecfa0-a94f-4bfd-a2ef-1cc1f2ef3da3","reason":"foobar"}}"#;
 
         let message = serde_json::from_str::<IngressMessages>(json).unwrap();
 
@@ -866,7 +913,7 @@ mod tests {
 
     #[test]
     fn can_deserialize_known_authorization_creation_failed_err() {
-        let json = r#"{"event":"authorization_creation_failed","ref":null,"topic":"client","payload":{"resource_id":"f16ecfa0-a94f-4bfd-a2ef-1cc1f2ef3da3","reason":"offline"}}"#;
+        let json = r#"{"event":"authorization_creation_failed","payload":{"resource_id":"f16ecfa0-a94f-4bfd-a2ef-1cc1f2ef3da3","reason":"offline"}}"#;
 
         let message = serde_json::from_str::<IngressMessages>(json).unwrap();
 
@@ -915,8 +962,10 @@ mod tests {
 
     #[test]
     fn serialize_no_relays_message() {
-        let message = EgressMessages::NoRelays {};
-        let expected_json = r#"{"event":"no_relays","payload":{}}"#;
+        let message = EgressMessages::NoRelays {
+            excluded_relay_ids: vec!["c5a1b2d3-0e8f-4a6b-9c7d-2e1f0a3b4c5d".parse().unwrap()],
+        };
+        let expected_json = r#"{"event":"no_relays","payload":{"excluded_relay_ids":["c5a1b2d3-0e8f-4a6b-9c7d-2e1f0a3b4c5d"]}}"#;
         let actual_json = serde_json::to_string(&message).unwrap();
 
         assert_eq!(actual_json, expected_json);
@@ -1018,6 +1067,50 @@ mod tests {
     }
 
     #[test]
+    fn can_deserialize_public_key_changed_of_client() {
+        let json = serde_json::json!({
+            "event": "public_key_changed",
+            "payload": {
+                "client_id": "a3632404-4b03-4468-9fc0-4a4c82415ade",
+                "public_key": "uMBCkAxTewfSgypIyxdQ18uCi84HLtKmQJy0wvQrYWY="
+            }
+        });
+
+        let msg: IngressMessages = serde_json::from_value(json).unwrap();
+        let IngressMessages::PublicKeyChanged(changed) = msg else {
+            panic!("expected PublicKeyChanged")
+        };
+        assert_eq!(
+            changed.peer,
+            Peer::Client {
+                client_id: "a3632404-4b03-4468-9fc0-4a4c82415ade".parse().unwrap()
+            }
+        );
+    }
+
+    #[test]
+    fn can_deserialize_public_key_changed_of_gateway() {
+        let json = serde_json::json!({
+            "event": "public_key_changed",
+            "payload": {
+                "gateway_id": "a3632404-4b03-4468-9fc0-4a4c82415ade",
+                "public_key": "uMBCkAxTewfSgypIyxdQ18uCi84HLtKmQJy0wvQrYWY="
+            }
+        });
+
+        let msg: IngressMessages = serde_json::from_value(json).unwrap();
+        let IngressMessages::PublicKeyChanged(changed) = msg else {
+            panic!("expected PublicKeyChanged")
+        };
+        assert_eq!(
+            changed.peer,
+            Peer::Gateway {
+                gateway_id: "a3632404-4b03-4468-9fc0-4a4c82415ade".parse().unwrap()
+            }
+        );
+    }
+
+    #[test]
     fn can_deserialize_device_domain_resolution_failed() {
         let json = serde_json::json!({
             "event": "device_domain_resolution_failed",
@@ -1032,6 +1125,85 @@ mod tests {
             msg,
             IngressMessages::DeviceDomainResolutionFailed(_)
         ));
+    }
+
+    #[test]
+    fn can_deserialize_not_a_device_reason() {
+        let json = serde_json::json!({
+            "event": "device_domain_resolution_failed",
+            "payload": {
+                "domain": "your-devices.firezone.network",
+                "reason": "not_a_device"
+            }
+        });
+
+        let msg: IngressMessages = serde_json::from_value(json).unwrap();
+        let IngressMessages::DeviceDomainResolutionFailed(failed) = msg else {
+            panic!("expected DeviceDomainResolutionFailed")
+        };
+        assert!(matches!(failed.reason, FailReason::NotADevice));
+    }
+
+    #[test]
+    fn browse_device_domain_serialises_correctly() {
+        let msg = EgressMessages::BrowseDeviceDomain {
+            domain: "firezone.network".to_owned(),
+        };
+
+        let actual = serde_json::to_value(&msg).unwrap();
+        let expected = serde_json::json!({
+            "event": "browse_device_domain",
+            "payload": {
+                "domain": "firezone.network",
+            }
+        });
+
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn can_deserialize_device_domain_browsed() {
+        let json = serde_json::json!({
+            "event": "device_domain_browsed",
+            "payload": {
+                "domain": "your-devices.firezone.network",
+                "names": ["alice-laptop.firezone.network", "alice-desktop.firezone.network"],
+                "ttl": 30,
+                "total": 5
+            }
+        });
+
+        let msg: IngressMessages = serde_json::from_value(json).unwrap();
+        let IngressMessages::DeviceDomainBrowsed(browsed) = msg else {
+            panic!("expected DeviceDomainBrowsed")
+        };
+        assert_eq!(browsed.domain, "your-devices.firezone.network");
+        assert_eq!(
+            browsed.names,
+            [
+                "alice-laptop.firezone.network",
+                "alice-desktop.firezone.network"
+            ]
+        );
+        assert_eq!(browsed.ttl, 30);
+        assert_eq!(browsed.total, 5);
+    }
+
+    #[test]
+    fn can_deserialize_device_domain_browse_failed() {
+        let json = serde_json::json!({
+            "event": "device_domain_browse_failed",
+            "payload": {
+                "domain": "ghost.firezone.network",
+                "reason": "not_found"
+            }
+        });
+
+        let msg: IngressMessages = serde_json::from_value(json).unwrap();
+        let IngressMessages::DeviceDomainBrowseFailed(failed) = msg else {
+            panic!("expected DeviceDomainBrowseFailed")
+        };
+        assert!(matches!(failed.reason, FailReason::NotFound));
     }
 
     #[test]

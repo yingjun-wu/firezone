@@ -27,7 +27,9 @@ public final class Store: ObservableObject {
   @Published private(set) var deviceTrustCertificateSummary: DeviceTrustCertificateSummary?
   @Published private(set) var favorites: Favorites
   @Published private(set) var resourceList: ResourceList = .loading
-  @Published private(set) var connectedDevices: [ConnectedDevice] = []
+
+  /// Not persisted, so it starts off with every launch and is re-sent to each session that connects.
+  @Published private(set) var forceRelayedConnections = false
 
   /// How a running session reads once the portal has named the actor.
   var sessionHeading: String {
@@ -94,6 +96,7 @@ public final class Store: ObservableObject {
   private struct ConfigurationSnapshot: Equatable {
     var providerConfiguration: [String: String]
     var internetResourceEnabled: Bool
+    var logFilter: String
     var startOnLogin: Bool
   }
 
@@ -112,7 +115,7 @@ public final class Store: ObservableObject {
   #if os(macOS)
     public init(
       configuration: Configuration? = nil,
-      sessionNotification: SessionNotificationProtocol = SessionNotification(),
+      sessionNotification: SessionNotificationProtocol? = nil,
       systemExtensionManager: (any SystemExtensionManagerProtocol)? = nil,
       updateChecker: (any UpdateCheckerProtocol)? = nil,
       tunnelManagerFactory: TunnelProviderManagerFactory = NETunnelProviderManagerFactory(),
@@ -121,9 +124,17 @@ public final class Store: ObservableObject {
       // swiftlint:disable:next no_userdefaults_standard
       userDefaults: UserDefaults = .standard
     ) {
+      let sessionNotification =
+        sessionNotification ?? SessionNotification(userDefaults: userDefaults)
+
       self.configuration = configuration ?? Configuration.shared
       self.updateChecker =
-        updateChecker ?? UpdateChecker(configuration: configuration, userDefaults: userDefaults)
+        updateChecker
+        ?? UpdateChecker(
+          configuration: configuration,
+          userDefaults: userDefaults,
+          sessionNotification: sessionNotification
+        )
       self.sessionNotification = sessionNotification
       self.systemExtensionManager = systemExtensionManager ?? SystemExtensionManager()
       self.tunnelManagerFactory = tunnelManagerFactory
@@ -137,7 +148,7 @@ public final class Store: ObservableObject {
   #else
     public init(
       configuration: Configuration? = nil,
-      sessionNotification: SessionNotificationProtocol = SessionNotification(),
+      sessionNotification: SessionNotificationProtocol? = nil,
       tunnelManagerFactory: TunnelProviderManagerFactory = NETunnelProviderManagerFactory(),
       x509CertificateSource: X509CertificateSource? = nil,
       logDirectory: URL? = SharedAccess.logFolderURL,
@@ -145,7 +156,8 @@ public final class Store: ObservableObject {
       userDefaults: UserDefaults = .standard
     ) {
       self.configuration = configuration ?? Configuration.shared
-      self.sessionNotification = sessionNotification
+      self.sessionNotification =
+        sessionNotification ?? SessionNotification(userDefaults: userDefaults)
       self.tunnelManagerFactory = tunnelManagerFactory
       self.x509CertificateSource = x509CertificateSource
       self.logDirectory = logDirectory
@@ -224,7 +236,7 @@ public final class Store: ObservableObject {
   #if os(macOS)
     /// Returns the appropriate menu bar icon name for the current state
     public var menuBarIconName: String {
-      Self.menuBarIcon(for: vpnStatus, updateAvailable: updateChecker.updateAvailable)
+      Self.menuBarIcon(for: vpnStatus, updateAvailable: updateChecker.downloadURL != nil)
     }
 
     /// Requests the menu bar dropdown to be opened programmatically.
@@ -310,6 +322,9 @@ public final class Store: ObservableObject {
     self.vpnStatus = newVPNStatus
 
     if newVPNStatus == .connected {
+      if forceRelayedConnections {
+        do { try await sendForceRelayedConnections() } catch { Log.error(error) }
+      }
       beginUpdatingState()
       fetchAndCacheFirezoneId()
       // Reset disconnect-alert dedup so failures during the next disconnect cycle aren't suppressed
@@ -327,50 +342,33 @@ public final class Store: ObservableObject {
           try manager().session()?.fetchLastDisconnectError { error in
             guard let error else { return }
 
-            let nsError = error as NSError
+            switch DisconnectError(error) {
+            case .connlib(let code, let reason, let id):
+              // Every `ConnlibError` is worded for the user, so it is product copy rather than
+              // a diagnostic and must not be reported as telemetry.
+              Log.info(reason)
 
-            guard nsError.domain == ConnlibError.errorDomain,
-              let code = ConnlibError.Code(rawValue: nsError.code),
-              let reason = nsError.userInfo["reason"] as? String,
-              let id = nsError.userInfo["id"] as? String
-            else {
-              // Every early return in the provider's `startTunnel` reports a
-              // `PacketTunnelProviderError`, which carries neither a reason nor an id and
-              // would otherwise be dropped silently.
-              if PacketTunnelProviderError.isCredentialNotConfigured(error) {
-                // The system started the tunnel while signed out.
-                Log.info(error.localizedDescription)
-              } else {
-                Log.error(error)
-              }
-
-              // Deduplicated on the error itself, since only connlib mints an id.
-              let id = "\(nsError.domain):\(nsError.code)"
-              let message = error.localizedDescription
-
+              // Only show the notification if we haven't shown this specific error before
               Task { @MainActor in
                 guard !self.shownAlertIds.contains(id) else { return }
-                await self.sessionNotification.showDisconnectedAlertMacOS(message)
+                switch code {
+                case .sessionExpired:
+                  self.sessionNotification.showDisconnectedNotification(
+                    reason, requiresSignIn: true)
+                case .disconnected:
+                  self.sessionNotification.showDisconnectedNotification(
+                    reason, requiresSignIn: false)
+                }
                 self.markAlertAsShown(id)
               }
-
-              return
-            }
-
-            // Every `ConnlibError` is worded for the user, so it is product copy rather than
-            // a diagnostic and must not be reported as telemetry.
-            Log.info(reason)
-
-            // Only show the alert if we haven't shown this specific error before
-            Task { @MainActor in
-              guard !self.shownAlertIds.contains(id) else { return }
-              switch code {
-              case .sessionExpired:
-                await self.sessionNotification.showSignedOutAlertMacOS(reason)
-              case .disconnected:
-                await self.sessionNotification.showDisconnectedAlertMacOS(reason)
-              }
-              self.markAlertAsShown(id)
+            case .packetTunnelProvider(.credentialNotConfigured):
+              // The system started the tunnel while signed out.
+              Log.info(error.localizedDescription)
+            case .packetTunnelProvider(.providerConfigurationIsInvalid),
+              .packetTunnelProvider(.firezoneIdIsInvalid),
+              .unknown:
+              // Not worded for the user, so only reported, which is how we learn about new ones.
+              Log.error(error)
             }
           }
         } catch {
@@ -490,6 +488,7 @@ public final class Store: ObservableObject {
             try IPCClient.start(
               session: session,
               token: nil,
+              signInSettings: nil,
               identityReference: identityReference()
             )
           } catch { Log.error(error) }
@@ -552,6 +551,7 @@ public final class Store: ObservableObject {
       try IPCClient.start(
         session: session,
         token: nil,
+        signInSettings: nil,
         identityReference: identityReference()
       )
     }
@@ -617,6 +617,7 @@ public final class Store: ObservableObject {
     ConfigurationSnapshot(
       providerConfiguration: configuration.toProviderConfiguration(),
       internetResourceEnabled: configuration.internetResourceEnabled,
+      logFilter: configuration.logFilter,
       startOnLogin: configuration.startOnLogin
     )
   }
@@ -668,6 +669,15 @@ public final class Store: ObservableObject {
         }
         synced.internetResourceEnabled = target.internetResourceEnabled
       }
+      if synced.logFilter != target.logFilter {
+        // A tunnel that is not running reads the saved filter when it starts.
+        if let session = try manager().session(),
+          [.connected, .connecting, .reasserting].contains(session.status)
+        {
+          try await IPCClient.setLogFilter(session: session, target.logFilter)
+        }
+        synced.logFilter = target.logFilter
+      }
     } catch {
       Log.error(error)
     }
@@ -684,7 +694,7 @@ public final class Store: ObservableObject {
     session.stopTunnel()
   }
 
-  func signIn(token: String) async throws {
+  func signIn(token: String, signInSettings: SignInSettings) async throws {
     try await manager().save(configuration: configuration)
     try await manager().enable()
 
@@ -699,8 +709,11 @@ public final class Store: ObservableObject {
     try IPCClient.start(
       session: session,
       token: token,
+      signInSettings: signInSettings,
       identityReference: identityReference()
     )
+
+    configuration.signedInWith = signInSettings
   }
 
   /// The keychain reference of the certificate the app displayed, [`nil`] when none is loadable.
@@ -708,11 +721,31 @@ public final class Store: ObservableObject {
     try? manager().identityReference()
   }
 
+  func resetConnlib() async throws {
+    guard let session = try manager().session(), session.status == .connected else { return }
+
+    try await IPCClient.manualReset(session: session)
+  }
+
+  func setForceRelayedConnections(_ enabled: Bool) async throws {
+    forceRelayedConnections = enabled
+
+    try await sendForceRelayedConnections()
+  }
+
+  private func sendForceRelayedConnections() async throws {
+    guard let session = try manager().session(), session.status == .connected else { return }
+
+    try await IPCClient.setForceRelayedConnections(session: session, forceRelayedConnections)
+  }
+
   func signOut() async throws {
     guard let session = try manager().session() else {
       throw VPNConfigurationManagerError.managerNotInitialized
     }
     try await IPCClient.signOut(session: session)
+
+    configuration.signedInWith = nil
   }
 
   // Calculates the total size of our logs by summing the size of the
@@ -892,7 +925,6 @@ public final class Store: ObservableObject {
     stateUpdateTask = nil
     resourceList = ResourceList.loading
     tunnelStateHash = Data()
-    connectedDevices.removeAll()
     actorName = nil
     Log.setStreamingActive(false)
   }
@@ -951,8 +983,6 @@ public final class Store: ObservableObject {
       if let resources = state.resources {
         resourceList = ResourceList.loaded(resources)
       }
-
-      connectedDevices = state.connectedDevices
 
       if state.actorName == nil, actorName != nil {
         Log.warning("Portal did not name the actor on `init`")

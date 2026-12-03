@@ -96,6 +96,20 @@ defmodule Portal.ActorFixtures do
   end
 
   @doc """
+  Generate the actor that owns an account's legacy Gateway tokens. Built as a
+  struct because no cast may set this type.
+  """
+  def legacy_gateway_actor_fixture(attrs \\ %{}) do
+    attrs = Enum.into(attrs, %{})
+    account = Map.get_lazy(attrs, :account, fn -> account_fixture() end)
+
+    %Portal.Actor{account_id: account.id, type: :legacy_gateway, name: "Legacy Gateway"}
+    |> Ecto.Changeset.change()
+    |> Portal.Actor.changeset()
+    |> Portal.Repo.insert!()
+  end
+
+  @doc """
   Generate an actor with an email.
   """
   def actor_with_email_fixture(attrs \\ %{}) do
@@ -125,5 +139,35 @@ defmodule Portal.ActorFixtures do
     |> Ecto.Changeset.change(created_by_directory_id: directory.id)
     |> Portal.Repo.update!()
     |> Portal.Repo.preload(:account)
+  end
+
+  @doc """
+  Update an actor's preferences, such as the channels a notification uses.
+
+      actor_preferences_fixture(actor, notifications: %{outdated_gateways: []})
+
+  """
+  def actor_preferences_fixture(actor, attrs \\ %{}) do
+    preferences_fields = Portal.Actor.Preferences.__schema__(:fields) -- [:notifications]
+    notifications_fields = Portal.Actor.Preferences.Notifications.__schema__(:fields)
+
+    actor
+    |> Ecto.Changeset.cast(%{preferences: Enum.into(attrs, %{})}, [])
+    |> Ecto.Changeset.cast_embed(:preferences,
+      with: fn preferences, attrs ->
+        (preferences || %Portal.Actor.Preferences{})
+        |> Ecto.Changeset.cast(attrs, preferences_fields)
+        |> Ecto.Changeset.cast_embed(:notifications,
+          with: fn notifications, attrs ->
+            Ecto.Changeset.cast(
+              notifications || %Portal.Actor.Preferences.Notifications{},
+              attrs,
+              notifications_fields
+            )
+          end
+        )
+      end
+    )
+    |> Portal.Repo.update!()
   end
 end

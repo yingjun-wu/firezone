@@ -1,8 +1,9 @@
 //! Bounded, metadata-only lifecycle observations. No sockets, credentials or packets.
+use jiff::Timestamp;
 use std::{
     collections::{HashMap, VecDeque},
     hash::Hash,
-    time::{Duration, Instant},
+    time::Duration,
 };
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionStage {
@@ -26,7 +27,7 @@ pub struct ConnectionObservation<T> {
 #[derive(Debug)]
 struct Attempt {
     generation: u64,
-    start: Instant,
+    start: Timestamp,
     seen: u16,
 }
 #[derive(Debug)]
@@ -47,7 +48,7 @@ impl<T> Default for ObservationLog<T> {
     }
 }
 impl<T: Copy + Eq + Hash> ObservationLog<T> {
-    pub fn begin(&mut self, id: T, ice: bool, now: Instant) {
+    pub fn begin(&mut self, id: T, ice: bool, now: Timestamp) {
         let before = self.pending.len();
         self.pending.retain(|event| event.connection != id);
         self.dropped = self
@@ -66,7 +67,7 @@ impl<T: Copy + Eq + Hash> ObservationLog<T> {
             self.record(id, ConnectionStage::IceStarted, now);
         }
     }
-    pub fn record(&mut self, id: T, stage: ConnectionStage, now: Instant) {
+    pub fn record(&mut self, id: T, stage: ConnectionStage, now: Timestamp) {
         let Some(attempt) = self.current.get_mut(&id) else {
             return;
         };
@@ -87,10 +88,13 @@ impl<T: Copy + Eq + Hash> ObservationLog<T> {
             connection: id,
             generation: attempt.generation,
             stage,
-            elapsed: now.saturating_duration_since(attempt.start),
+            elapsed: now
+                .max(attempt.start)
+                .duration_since(attempt.start)
+                .unsigned_abs(),
         });
     }
-    pub fn terminal(&mut self, id: T, stage: ConnectionStage, now: Instant) {
+    pub fn terminal(&mut self, id: T, stage: ConnectionStage, now: Timestamp) {
         self.record(id, stage, now);
         self.current.remove(&id);
     }
@@ -110,7 +114,7 @@ mod tests {
     #[test]
     fn stages_are_once_per_generation_and_terminal_cannot_be_replayed() {
         let mut l = ObservationLog::default();
-        let now = Instant::now();
+        let now = Timestamp::UNIX_EPOCH;
         l.begin(1, true, now);
         l.record(1, ConnectionStage::Ready, now);
         l.record(1, ConnectionStage::Ready, now);
@@ -124,7 +128,7 @@ mod tests {
     #[test]
     fn iceless_does_not_claim_ice_and_queue_is_bounded() {
         let mut l = ObservationLog::default();
-        let now = Instant::now();
+        let now = Timestamp::UNIX_EPOCH;
         l.begin(1, false, now);
         assert!(l.poll().is_none());
         for id in 0..400 {
@@ -136,7 +140,7 @@ mod tests {
     #[test]
     fn path_and_rekey_events_repeat_without_creating_attempts() {
         let mut l = ObservationLog::default();
-        let now = Instant::now();
+        let now = Timestamp::UNIX_EPOCH;
         l.begin(1, false, now);
         for _ in 0..2 {
             l.record(1, ConnectionStage::PathChanged, now);

@@ -12,12 +12,48 @@ defmodule PortalAPI.Client.SocketTest do
   import Portal.FeaturesFixtures
   import Portal.SubjectFixtures
   import Portal.TrustAnchorFixtures
+  alias Portal.Fixture
   alias PortalAPI.Client.Socket
 
   # The actual client IP used for tests that verify remote_ip tracking
   @client_remote_ip {189, 172, 73, 153}
 
   describe "connect/3" do
+    test "only new device IDs consume the account registration bucket" do
+      Portal.Config.put_env_override(:portal, PortalAPI.Sockets.RateLimit,
+        refill_rate: 100_000,
+        capacity: 100_000
+      )
+
+      account = account_fixture(limits: %{users_count: 6, connected_devices_per_actor: 3})
+      token = client_token_fixture(account: account) |> encode_token()
+      attrs = connect_attrs(token: token)
+      info = build_connect_info(token: token)
+      assert {:ok, first} = connect(Socket, attrs, connect_info: info)
+      for _ <- 1..55, do: assert(:ok == Portal.Devices.RegistrationRateLimit.check(account))
+      assert {:error, {:rate_limit, _}} = Portal.Devices.RegistrationRateLimit.check(account)
+
+      rotated = Map.put(attrs, "public_key", generate_public_key())
+      assert {:ok, renewed} = connect(Socket, rotated, connect_info: info)
+      assert first.assigns.client.id == renewed.assigns.client.id
+      refute first.assigns.client.public_key == renewed.assigns.client.public_key
+
+      assert {:error, {:rate_limit, _}} =
+               connect(Socket, Map.put(attrs, "external_id", Ecto.UUID.generate()),
+                 connect_info: info
+               )
+
+      other_token = client_token_fixture(account: account) |> encode_token()
+      other_info = build_connect_info(token: other_token, ip: {198, 51, 100, 42})
+
+      assert {:error, {:rate_limit, _}} =
+               connect(Socket, connect_attrs(token: other_token), connect_info: other_info)
+
+      assert Repo.aggregate(Portal.Device, :count, :id) == 1
+      Repo.delete!(first.assigns.client)
+      assert {:error, {:rate_limit, _}} = connect(Socket, attrs, connect_info: info)
+    end
+
     test "returns error when token is missing" do
       connect_info = build_connect_info()
       assert connect(Socket, %{}, connect_info: connect_info) == {:error, :missing_token}
@@ -155,6 +191,7 @@ defmodule PortalAPI.Client.SocketTest do
 
       assert client.firezone_id == attrs["external_id"]
       assert socket.assigns.client_version == "1.3.0"
+      assert client.actor_id == token.actor_id
 
       assert is_reference(socket.assigns.session_ref)
       assert client.public_key == attrs["public_key"]
@@ -165,6 +202,19 @@ defmodule PortalAPI.Client.SocketTest do
       assert client.last_seen_remote_ip_location_lat == 50.4333
       assert client.last_seen_remote_ip_location_lon == 30.5167
       assert client.last_seen_version == "1.3.0"
+    end
+
+    test "records the connecting actor on a new client before the session flush" do
+      token = client_token_fixture()
+      encoded_token = encode_token(token)
+
+      attrs = connect_attrs(token: encoded_token)
+      connect_info = build_connect_info(ip: @client_remote_ip, token: encoded_token)
+
+      assert {:ok, socket} = connect(Socket, attrs, connect_info: connect_info)
+      client = Map.fetch!(socket.assigns, :client)
+
+      assert Repo.get_by!(Portal.DeviceActor, device_id: client.id).actor_id == token.actor_id
     end
 
     test "creates a new client for service account identity" do
@@ -421,6 +471,83 @@ defmodule PortalAPI.Client.SocketTest do
       assert {:ok, _socket} = connect(Socket, attrs, connect_info: connect_info)
     end
 
+    test "on a full Business account blocks a new user but not an active one" do
+      account = business_account_fixture()
+      update_account(account, %{limits: %{monthly_active_users_count: 1}})
+
+      active = actor_fixture(account: account, type: :account_user)
+      client = Portal.DeviceFixtures.client_fixture(account: account, actor: active)
+
+      Portal.ClientSessionFixtures.client_session_fixture(
+        account: account,
+        actor: active,
+        client: client
+      )
+
+      new_user = actor_fixture(account: account, type: :account_user)
+
+      new_token = encode_token(client_token_fixture(account: account, actor: new_user))
+
+      assert connect(Socket, connect_attrs(token: new_token),
+               connect_info: build_connect_info(token: new_token)
+             ) == {:error, :limits_exceeded}
+
+      active_token = encode_token(client_token_fixture(account: account, actor: active))
+
+      assert {:ok, _socket} =
+               connect(Socket, connect_attrs(token: active_token),
+                 connect_info: build_connect_info(token: active_token)
+               )
+    end
+
+    test "refuses a new device when the actor is at connected_devices_per_actor" do
+      account = account_fixture()
+      update_account(account, %{limits: %{connected_devices_per_actor: 1}})
+      actor = actor_fixture(account: account, type: :account_user)
+
+      online = Portal.DeviceFixtures.client_fixture(account: account, actor: actor)
+      :ok = Portal.Presence.Devices.connect(online, Ecto.UUID.generate())
+
+      token = encode_token(client_token_fixture(account: account, actor: actor))
+
+      assert connect(Socket, connect_attrs(token: token),
+               connect_info: build_connect_info(token: token)
+             ) == {:error, :connected_devices_limit_reached}
+    end
+
+    test "allows a new device while below connected_devices_per_actor" do
+      account = account_fixture()
+      update_account(account, %{limits: %{connected_devices_per_actor: 2}})
+      actor = actor_fixture(account: account, type: :account_user)
+
+      online = Portal.DeviceFixtures.client_fixture(account: account, actor: actor)
+      :ok = Portal.Presence.Devices.connect(online, Ecto.UUID.generate())
+
+      token = encode_token(client_token_fixture(account: account, actor: actor))
+
+      assert {:ok, _socket} =
+               connect(Socket, connect_attrs(token: token),
+                 connect_info: build_connect_info(token: token)
+               )
+    end
+
+    test "does not count other actors' devices toward connected_devices_per_actor" do
+      account = account_fixture()
+      update_account(account, %{limits: %{connected_devices_per_actor: 1}})
+      actor = actor_fixture(account: account, type: :account_user)
+      other = actor_fixture(account: account, type: :account_user)
+
+      online = Portal.DeviceFixtures.client_fixture(account: account, actor: other)
+      :ok = Portal.Presence.Devices.connect(online, Ecto.UUID.generate())
+
+      token = encode_token(client_token_fixture(account: account, actor: actor))
+
+      assert {:ok, _socket} =
+               connect(Socket, connect_attrs(token: token),
+                 connect_info: build_connect_info(token: token)
+               )
+    end
+
     test "returns error when service_accounts_limit_exceeded is true" do
       account = account_fixture()
       update_account(account, %{service_accounts_limit_exceeded: true})
@@ -474,7 +601,7 @@ defmodule PortalAPI.Client.SocketTest do
       client = socket.assigns.client
 
       assert is_reference(socket.assigns.session_ref)
-      assert client.client_token_id == token.id
+      assert client.token_id == token.id
       assert client.last_seen_user_agent == connect_info.user_agent
       assert client.last_seen_remote_ip == @client_remote_ip
       assert client.last_seen_remote_ip_location_region == "Ukraine"
@@ -515,11 +642,25 @@ defmodule PortalAPI.Client.SocketTest do
   describe "connect/3 device attestation" do
     setup :setup_device_trust
 
-    test "attests the device from the presented certificate", %{pki: pki, token: token} do
+    test "attests the device from the presented certificate", %{
+      account: account,
+      pki: pki,
+      token: token,
+      trust_anchor: trust_anchor
+    } do
+      trust_anchor_fixture(account: account)
       connect_info = attested_connect_info(pki, token)
 
       assert {:ok, socket} = connect(Socket, connect_attrs([]), connect_info: connect_info)
       assert socket.assigns.client.attested?
+
+      {:ok, leaf} = Portal.Crypto.X509.decode_der_certificate(connect_info.peer_data.ssl_cert, :otp)
+      not_after = Portal.Crypto.X509.not_after(leaf)
+      assert socket.assigns.client.attested_until == %{not_after | microsecond: {0, 6}}
+
+      assert socket.assigns.trust_anchor_certificate_ids ==
+               Enum.map(trust_anchor.certificates, & &1.id)
+
       assert socket.assigns.client.last_attested_device_serial == "C02XK1ZGJGH5"
       assert socket.assigns.client.last_attested_cert_fingerprint
 
@@ -537,7 +678,8 @@ defmodule PortalAPI.Client.SocketTest do
     test "authenticates from X.509 identity claims without a client token", %{
       account: account,
       actor: actor,
-      pki: pki
+      pki: pki,
+      trust_anchor: trust_anchor
     } do
       provider = x509_provider_fixture(account: account, is_disabled: false)
 
@@ -553,7 +695,10 @@ defmodule PortalAPI.Client.SocketTest do
       assert socket.assigns.subject.credential.auth_provider_id == provider.id
       assert socket.assigns.subject.expires_at.microsecond == {0, 6}
       assert socket.assigns.client.attested?
-      assert is_nil(socket.assigns.client.client_token_id)
+      assert is_nil(socket.assigns.client.token_id)
+
+      assert socket.assigns.trust_anchor_certificate_ids ==
+               Enum.map(trust_anchor.certificates, & &1.id)
     end
 
     test "authenticates a service account from an X.509 actor ID claim", %{
@@ -575,7 +720,7 @@ defmodule PortalAPI.Client.SocketTest do
       assert %Portal.Authentication.Credential.X509{} = socket.assigns.subject.credential
       assert socket.assigns.subject.credential.auth_provider_id == provider.id
       assert socket.assigns.client.attested?
-      assert is_nil(socket.assigns.client.client_token_id)
+      assert is_nil(socket.assigns.client.token_id)
     end
 
     test "prefers an X.509 actor ID claim over an email claim", %{
@@ -1016,7 +1161,8 @@ defmodule PortalAPI.Client.SocketTest do
       token: token
     } do
       _provider = x509_provider_fixture(account: account, is_disabled: false)
-      unknown_actor = %{actor | email: "unknown@example.com"}
+      unknown_email = Fixture.unique_email("unknown")
+      unknown_actor = %{actor | email: unknown_email}
       untrusted_pki = pki()
 
       connect_info =
@@ -1033,7 +1179,7 @@ defmodule PortalAPI.Client.SocketTest do
         end)
 
       assert log =~ "untrusted_chain"
-      refute log =~ "x509_user_not_found"
+      refute Fixture.logged_lines(log, unknown_email) =~ "x509_user_not_found"
     end
 
     test "rate limits failed X.509 authentication before repeating validation", %{
@@ -1144,6 +1290,208 @@ defmodule PortalAPI.Client.SocketTest do
     end
   end
 
+  describe "connect/3 device key" do
+    setup do
+      Portal.Config.put_env_override(:portal, :mtls_external_url, "https://mtls.firezone.test/")
+      account = account_fixture()
+      actor = actor_fixture(account: account)
+      key = Portal.DeviceCAFixtures.device_key()
+
+      %{
+        account: account,
+        actor: actor,
+        key: key,
+        token: encode_token(client_token_fixture(account: account, actor: actor))
+      }
+    end
+
+    test "finds the device by its key", %{account: account, key: key, token: token} do
+      assert {:ok, socket} =
+               connect(Socket, connect_attrs(external_id: "fz-1"), connect_info: key_connect_info(account, key, token))
+
+      client = Repo.get_by!(Portal.Device, id: socket.assigns.client.id)
+      assert client.key_hash == key.key_hash
+      refute socket.assigns.client.attested?
+
+      assert {:ok, again} =
+               connect(Socket, connect_attrs(external_id: "fz-2"), connect_info: key_connect_info(account, key, token))
+
+      assert again.assigns.client.id == client.id
+    end
+
+    test "claims the actor's row with the reported firezone_id and no key", %{
+      account: account,
+      actor: actor,
+      key: key,
+      token: token
+    } do
+      existing = client_fixture(account: account, actor: actor, firezone_id: "fz-1")
+      verified_at = DateTime.utc_now()
+      existing |> Ecto.Changeset.change(verified_at: verified_at) |> Repo.update!()
+
+      assert {:ok, socket} =
+               connect(Socket, connect_attrs(external_id: "fz-1"), connect_info: key_connect_info(account, key, token))
+
+      assert socket.assigns.client.id == existing.id
+      client = Repo.get_by!(Portal.Device, id: existing.id)
+      assert client.key_hash == key.key_hash
+      assert client.firezone_id == "fz-1"
+      assert client.verified_at
+    end
+
+    test "does not claim the row of another actor", %{account: account, key: key, token: token} do
+      other = client_fixture(account: account, actor: actor_fixture(account: account), firezone_id: "fz-1")
+
+      assert {:ok, socket} =
+               connect(Socket, connect_attrs(external_id: "fz-1"), connect_info: key_connect_info(account, key, token))
+
+      refute socket.assigns.client.id == other.id
+      assert is_nil(Repo.get_by!(Portal.Device, id: other.id).key_hash)
+    end
+
+    test "a connect without the key never finds a row with a key", %{account: account, key: key, token: token} do
+      attrs = connect_attrs(external_id: "fz-1")
+      assert {:ok, keyed} = connect(Socket, attrs, connect_info: key_connect_info(account, key, token))
+      assert {:ok, unkeyed} = connect(Socket, attrs, connect_info: build_connect_info(token: token))
+
+      refute unkeyed.assigns.client.id == keyed.assigns.client.id
+      assert is_nil(unkeyed.assigns.client.key_hash)
+    end
+
+    test "a new key with the firezone_id of a row with a key gets a new row", %{
+      account: account,
+      key: key,
+      token: token
+    } do
+      attrs = connect_attrs(external_id: "fz-1")
+      assert {:ok, first} = connect(Socket, attrs, connect_info: key_connect_info(account, key, token))
+
+      other_key = Portal.DeviceCAFixtures.device_key()
+      assert {:ok, second} = connect(Socket, attrs, connect_info: key_connect_info(account, other_key, token))
+
+      refute second.assigns.client.id == first.assigns.client.id
+      assert Repo.get_by!(Portal.Device, id: first.assigns.client.id).key_hash == key.key_hash
+    end
+
+    test "a 1.6.0 Client without a key keeps its first connection", %{token: token} do
+      attrs = connect_attrs([])
+      info = fn -> build_connect_info(token: token, user_agent: "Ubuntu/24.4.0 headless-client/1.6.0 (x86_64; 6.8.0)") end
+      assert {:ok, socket} = connect(Socket, attrs, connect_info: info.())
+      :ok = Portal.PG.join(socket.assigns.client.id)
+
+      assert connect(Socket, attrs, connect_info: info.()) == {:error, :device_in_use}
+    end
+
+    test "an older Client without a key keeps its newest connection", %{token: token} do
+      attrs = connect_attrs([])
+      info = fn -> build_connect_info(token: token, user_agent: "Ubuntu/24.4.0 headless-client/1.5.6 (x86_64; 6.8.0)") end
+      assert {:ok, socket} = connect(Socket, attrs, connect_info: info.())
+      :ok = Portal.PG.join(socket.assigns.client.id)
+
+      assert {:ok, _socket} = connect(Socket, attrs, connect_info: info.())
+    end
+
+    test "a newer connection with the key replaces the first", %{account: account, key: key, token: token} do
+      attrs = connect_attrs([])
+      assert {:ok, socket} = connect(Socket, attrs, connect_info: key_connect_info(account, key, token))
+      :ok = Portal.PG.join(socket.assigns.client.id)
+
+      assert {:ok, next} = connect(Socket, attrs, connect_info: key_connect_info(account, key, token))
+      assert next.assigns.client.id == socket.assigns.client.id
+    end
+
+    test "does not claim a row that is connected without a key", %{
+      account: account,
+      actor: actor,
+      key: key,
+      token: token
+    } do
+      existing = client_fixture(account: account, actor: actor, firezone_id: "fz-1")
+      :ok = Portal.PG.join(existing.id)
+
+      assert connect(Socket, connect_attrs(external_id: "fz-1"), connect_info: key_connect_info(account, key, token)) ==
+               {:error, :device_in_use}
+
+      assert is_nil(Repo.get_by!(Portal.Device, id: existing.id).key_hash)
+    end
+
+    test "refuses a certificate from an earlier CA of the account", %{account: account, key: key, token: token} do
+      info = key_connect_info(account, key, token)
+      Portal.DeviceCertificateAuthority |> Repo.get_by!(account_id: account.id) |> Repo.delete!()
+      {:ok, _ca} = Portal.DeviceCA.ensure(account.id)
+
+      assert connect(Socket, connect_attrs([]), connect_info: info) == {:error, :device_certificate_invalid}
+    end
+
+    test "refuses the key of a gateway", %{account: account, key: key, token: token} do
+      gateway_fixture(account: account)
+      |> Ecto.Changeset.change(key_hash: key.key_hash)
+      |> Repo.update!()
+
+      assert connect(Socket, connect_attrs([]), connect_info: key_connect_info(account, key, token)) ==
+               {:error, :device_key_conflict}
+    end
+  end
+
+  describe "connect/3 enrollment limit" do
+    setup do
+      Portal.Config.put_env_override(:portal, PortalAPI.Sockets.RateLimit,
+        refill_rate: 100_000,
+        capacity: 100_000
+      )
+
+      account = account_fixture(limits: %{users_count: 6, connected_devices_per_actor: 10})
+      actor = actor_fixture(account: account, type: :service_account)
+      token = client_token_fixture(account: account, actor: actor, enrollment_limit: 1)
+      %{account: account, token: token, encoded: encode_token(token)}
+    end
+
+    test "records the token on the devices it enrolls", %{token: token, encoded: encoded} do
+      assert {:ok, socket} = connect(Socket, connect_attrs(token: encoded), connect_info: build_connect_info(token: encoded))
+      assert Repo.get_by!(Portal.Device, id: socket.assigns.client.id).enrolled_token_id == token.id
+    end
+
+    test "refuses a new device at the limit and keeps the enrolled one", %{encoded: encoded} do
+      info = build_connect_info(token: encoded)
+      attrs = connect_attrs(external_id: "fz-1")
+      assert {:ok, first} = connect(Socket, attrs, connect_info: info)
+
+      assert connect(Socket, connect_attrs(external_id: "fz-2"), connect_info: info) ==
+               {:error, :enrollment_limit_reached}
+
+      assert {:ok, again} = connect(Socket, attrs, connect_info: info)
+      assert again.assigns.client.id == first.assigns.client.id
+    end
+
+    test "deleting a device frees its place", %{encoded: encoded} do
+      info = build_connect_info(token: encoded)
+      assert {:ok, first} = connect(Socket, connect_attrs(external_id: "fz-1"), connect_info: info)
+      Repo.delete!(first.assigns.client)
+
+      assert {:ok, _socket} = connect(Socket, connect_attrs(external_id: "fz-2"), connect_info: info)
+    end
+
+    test "counts devices with a key", %{account: account, encoded: encoded} do
+      Portal.Config.put_env_override(:portal, :mtls_external_url, "https://mtls.firezone.test/")
+      key = Portal.DeviceCAFixtures.device_key()
+      assert {:ok, _socket} = connect(Socket, connect_attrs([]), connect_info: key_connect_info(account, key, encoded))
+
+      next_key = Portal.DeviceCAFixtures.device_key()
+
+      assert connect(Socket, connect_attrs([]), connect_info: key_connect_info(account, next_key, encoded)) ==
+               {:error, :enrollment_limit_reached}
+    end
+
+    test "a token without a limit enrolls any number of devices", %{account: account} do
+      encoded = client_token_fixture(account: account) |> encode_token()
+      info = build_connect_info(token: encoded)
+
+      for id <- ["fz-1", "fz-2", "fz-3"] do
+        assert {:ok, _socket} = connect(Socket, connect_attrs(external_id: id), connect_info: info)
+      end
+    end
+  end
+
   describe "connect/3 posture rows" do
     setup do
       account = Portal.DevicePostureFixtures.device_posture_account_fixture()
@@ -1203,6 +1551,35 @@ defmodule PortalAPI.Client.SocketTest do
 
       assert {:ok, client, false} = Socket.Database.resolve_client(changeset, nil, subject)
       assert client.id == existing.id
+    end
+
+    test "an unattested connect resolves another actor's device with the same firezone_id", %{
+      account: account,
+      actor: actor,
+      subject: subject
+    } do
+      existing = client_fixture(account: account, actor: actor_fixture(account: account), firezone_id: "fz-shared")
+
+      changeset =
+        device_trust_changeset(account, actor, %{"name" => "Shared", "firezone_id" => "fz-shared"})
+
+      assert {:ok, client, false} = Socket.Database.resolve_client(changeset, nil, subject)
+      assert client.id == existing.id
+    end
+
+    test "an unattested connect never resolves a gateway with the same firezone_id", %{
+      account: account,
+      actor: actor,
+      subject: subject
+    } do
+      gateway = gateway_fixture(account: account, firezone_id: "fz-gateway")
+
+      changeset =
+        device_trust_changeset(account, actor, %{"name" => "New", "firezone_id" => "fz-gateway"})
+
+      assert {:ok, client, false} = Socket.Database.resolve_client(changeset, nil, subject)
+      assert client.id != gateway.id
+      assert client.type == :client
     end
 
     test "an unattested connect with no match inserts a new device", %{
@@ -1357,6 +1734,36 @@ defmodule PortalAPI.Client.SocketTest do
                |> Portal.Safe.unscoped()
                |> Portal.Safe.insert()
     end
+  end
+
+  test "attested registrations use the same bucket while existing proofs remain free" do
+    account = account_fixture(limits: %{users_count: 6, connected_devices_per_actor: 3})
+    actor = actor_fixture(account: account)
+    subject = subject_fixture(account: account, actor: actor)
+
+    changeset =
+      device_trust_changeset(account, actor, %{"name" => "Attested", "firezone_id" => "fz"})
+
+    proof = %{
+      identifiers: %{last_attested_mdm_device_id: "mdm-1"},
+      last_attested_cert_serial: "AA",
+      last_attested_cert_fingerprint: "fp",
+      last_attested_cert_issuer: <<"issuer">>
+    }
+
+    assert {:ok, first, true} = resolve_with_proof(changeset, proof, subject)
+    for _ <- 1..55, do: assert(:ok == Portal.Devices.RegistrationRateLimit.check(account))
+    assert {:ok, existing, true} = resolve_with_proof(changeset, proof, subject)
+    assert first.id == existing.id
+
+    new_proof = %{
+      proof
+      | identifiers: %{last_attested_mdm_device_id: "mdm-2"},
+        last_attested_cert_serial: "BB",
+        last_attested_cert_fingerprint: "new-fp"
+    }
+
+    assert {:error, {:rate_limit, _}} = resolve_with_proof(changeset, new_proof, subject)
   end
 
   describe "resolve_client/4 device-trust proof" do
@@ -1814,6 +2221,7 @@ defmodule PortalAPI.Client.SocketTest do
         proof.last_attested_cert_issuer,
         proof.last_attested_cert_serial,
         Map.get(proof.identifiers, :last_attested_mdm_device_id),
+        [],
         subject
       )
 
@@ -1852,12 +2260,18 @@ defmodule PortalAPI.Client.SocketTest do
     account = account_fixture()
     enable_feature(:x509_auth)
     pki = pki()
-    trust_anchor_fixture(account: account, certs: [pki.ca_der])
+    trust_anchor = trust_anchor_fixture(account: account, certs: [pki.ca_der])
 
     actor = actor_fixture(account: account)
     token = client_token_fixture(account: account, actor: actor)
 
-    %{account: account, actor: actor, pki: pki, token: encode_token(token)}
+    %{
+      account: account,
+      actor: actor,
+      pki: pki,
+      token: encode_token(token),
+      trust_anchor: trust_anchor
+    }
   end
 
   defp assert_invalid_x509_identity(certificate, token \\ nil) do
@@ -1868,6 +2282,14 @@ defmodule PortalAPI.Client.SocketTest do
              assert connect(Socket, connect_attrs([]), connect_info: connect_info) ==
                       {:error, :invalid_x509_identity}
            end) =~ "invalid_x509_identity"
+  end
+
+  defp key_connect_info(account, key, token) do
+    build_connect_info(
+      token: token,
+      host: "mtls.firezone.test",
+      client_cert: Portal.DeviceCAFixtures.device_certificate(account, key)
+    )
   end
 
   defp attested_connect_info(pki, token) do

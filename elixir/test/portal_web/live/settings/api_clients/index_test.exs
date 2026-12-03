@@ -94,6 +94,18 @@ defmodule PortalWeb.Settings.ApiClients.IndexTest do
       assert account_id == account.id
     end
 
+    test "loads the tokens only after the socket connects", %{conn: conn, account: account, actor: actor} do
+      conn = authorize_conn(conn, actor)
+
+      static = conn |> get(~p"/#{account}/settings/api_clients") |> html_response(200)
+      assert static =~ ~s(id="api-tokens-skeleton")
+      refute static =~ "No API tokens yet"
+
+      {:ok, _lv, html} = live(conn, ~p"/#{account}/settings/api_clients")
+      assert html =~ "No API tokens yet"
+      refute html =~ ~s(id="api-tokens-skeleton")
+    end
+
     test "renders empty state when no tokens", %{conn: conn, account: account, actor: actor} do
       {:ok, _lv, html} =
         conn
@@ -511,6 +523,47 @@ defmodule PortalWeb.Settings.ApiClients.IndexTest do
       html = render_click(lv, "delete", %{"id" => api_client.id})
       refute html =~ "Delete Client"
       refute Repo.get_by(Actor, account_id: account.id, id: api_client.id)
+    end
+  end
+
+  describe "events queued after the panel closes" do
+    for {event, params} <- [
+          {"validate_edit", %{"actor" => %{"name" => "Late"}}},
+          {"update_actor", %{"actor" => %{"name" => "Late"}, "api_token" => %{"scopes" => ["sites:write"]}}}
+        ] do
+      test "ignores #{event}", %{conn: conn, account: account, actor: actor} do
+        api_client = actor_fixture(type: :api_client, account: account)
+        api_token_fixture(actor: api_client, account: account)
+
+        {:ok, lv, _html} =
+          conn
+          |> authorize_conn(actor)
+          |> live(~p"/#{account}/settings/api_clients/#{api_client}/edit")
+
+        render_click(lv, "close_panel")
+        assert_patch(lv, ~p"/#{account}/settings/api_clients")
+
+        render_click(lv, unquote(event), unquote(Macro.escape(params)))
+
+        assert Repo.get_by!(Actor, account_id: account.id, id: api_client.id).name == api_client.name
+      end
+    end
+
+    for event <- ["delete", "disable", "enable"] do
+      test "ignores #{event} for a deleted API client", %{conn: conn, account: account, actor: actor} do
+        api_client = actor_fixture(type: :api_client, account: account)
+        api_token_fixture(actor: api_client, account: account)
+
+        {:ok, lv, _html} =
+          conn
+          |> authorize_conn(actor)
+          |> live(~p"/#{account}/settings/api_clients")
+
+        render_click(lv, "delete", %{"id" => api_client.id})
+        render_click(lv, unquote(event), %{"id" => api_client.id})
+
+        refute render(lv) =~ api_client.name
+      end
     end
   end
 end

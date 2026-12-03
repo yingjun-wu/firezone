@@ -9,9 +9,8 @@ This is not an in depth guide for setting up all dependencies, but it should giv
 Prerequisites:
 
 - All prerequisites in the [CONTRIBUTING](../docs/CONTRIBUTING.md) guide
-- From the `elixir/` directory, install all tools from `.tool-versions` using
-  [Mise](https://mise.jdx.dev/) (`cd elixir && mise install`) or
-  [asdf](https://asdf-vm.com/) (`cd elixir && asdf install`)
+- From the `elixir/` directory, install all tools from `mise.toml` using
+  [Mise](https://mise.jdx.dev/) (`cd elixir && mise install`)
 
 From the top level directory of the Firezone repo start the Postgres container:
 
@@ -156,8 +155,10 @@ Both supported clients cope with that:
 
 - Claude Code supports Client ID Metadata Documents and discovers them
   automatically when dynamic registration is unavailable.
-- ChatGPT recommends CIMD with public-client token exchange (`none`), which is
-  the only method this server advertises.
+- Public clients continue to use `none` with PKCE.
+- ChatGPT also supports `private_key_jwt`. The server honors the client's
+  preference when supported. Signed clients must publish an HTTPS `jwks_uri`
+  and provide RS256 assertions for token exchange, refresh, and revocation.
 
 So neither needs anything hosted or registered on your side.
 

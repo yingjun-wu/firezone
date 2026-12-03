@@ -1,15 +1,28 @@
 defmodule PortalWeb.SignUp do
+  @moduledoc """
+  Sign-up for a new organization.
+
+  The chooser offers Google, GitHub or an email address. Google and GitHub verify the
+  email through `PortalWeb.OIDCController`. An email address is verified by a link that
+  only works in the browser that requested it (`PortalWeb.SignUpController.verify/2`).
+  Either way the verified email ends up in the session as an identity, and the details
+  form creates the account through `PortalWeb.SignUpController.complete_identity/2`.
+  """
   use PortalWeb, {:live_view, layout: {PortalWeb.Layouts, :auth}}
   import Ecto.Changeset
   alias __MODULE__.Database
+  alias PortalWeb.Components.Turnstile
+  alias PortalWeb.PublicEmailRateLimit
   require Logger
 
   @sign_up_token_salt "sign_up_email_v1"
   @sign_up_token_max_age 86_400
-  @google_sign_up_session_key "google_sign_up"
-  @google_sign_up_max_age 900
+  @idp_sign_up_session_key "idp_sign_up"
+  @idp_sign_up_max_age 900
+  @email_sign_up_max_age 3600
+  @idp_sign_up_providers ~w[google github]
+  @verified_providers ~w[google github email]
   @email_domain_error "This email domain is not allowed at this time."
-  @google_session_error "Your Google sign-up session is invalid or has expired. Please try again."
 
   # ── Full registration schema ──────────────────────────────────────────────────
 
@@ -24,49 +37,26 @@ defmodule PortalWeb.SignUp do
     import Ecto.Changeset
     import Portal.Changeset
 
+    @type t :: %__MODULE__{}
+
     embedded_schema do
       field(:email, :string)
-      field(:phone, :string)
       embeds_one(:account, Portal.Account)
       embeds_one(:actor, Actor)
-      embeds_one(:sign_up_survey, Portal.Account.Metadata.SignUpSurvey)
+      embeds_one(:sign_up_survey, Portal.SignUpSurvey)
     end
 
     @spec changeset(map()) :: Ecto.Changeset.t()
     def changeset(attrs) do
       %Registration{}
-      |> cast(attrs, [:email, :phone])
+      |> cast(attrs, [:email])
       |> validate_required([:email])
       |> trim_change(:email)
-      |> trim_change(:phone)
       |> validate_email(:email, message: "invalid email")
-      |> validate_email_allowed()
+      |> PortalWeb.EmailForm.validate_email_allowed(:email)
       |> cast_embed(:account, with: fn _account, a -> create_account_changeset(a) end)
       |> cast_embed(:actor, with: fn _actor, a -> create_actor_changeset(a) end)
       |> cast_embed(:sign_up_survey, required: true)
-    end
-
-    defp validate_email_allowed(changeset) do
-      whitelisted_domains = Portal.Config.get_env(:portal, :sign_up_whitelisted_domains)
-      do_validate_email_allowed(changeset, whitelisted_domains)
-    end
-
-    defp do_validate_email_allowed(changeset, []), do: changeset
-
-    defp do_validate_email_allowed(changeset, whitelisted_domains) do
-      validate_change(changeset, :email, fn :email, email ->
-        if email_allowed?(email, whitelisted_domains),
-          do: [],
-          else: [email: "domain not allowed"]
-      end)
-    end
-
-    defp email_allowed?(email, whitelisted_domains) do
-      with [_, domain] <- String.split(email, "@", parts: 2) do
-        Enum.member?(whitelisted_domains, domain)
-      else
-        _ -> false
-      end
     end
 
     defp create_account_changeset(attrs) do
@@ -86,118 +76,152 @@ defmodule PortalWeb.SignUp do
 
   # ── Mount & params ────────────────────────────────────────────────────────────
 
-  def mount(_params, session, socket) do
-    user_agent = Phoenix.LiveView.get_connect_info(socket, :user_agent)
-    real_ip = PortalWeb.Authentication.real_ip(socket)
-    website_attribution = PortalWeb.WebsiteAttribution.fetch(session)
+  # Accounts are never created from a client, so a client that lands here signs in instead.
+  def mount(params, session, socket) do
+    sign_in_params = PortalWeb.Authentication.take_sign_in_params(params)
 
-    case socket.assigns.live_action do
-      :verify ->
-        {:ok,
-         assign(socket,
-           page_title: "Verify Sign Up",
-           step: :verifying,
-           account: nil,
-           provider: nil,
-           google_provider: nil,
-           actor: nil,
-           error_message: nil,
-           website_attribution: website_attribution,
-           user_agent: user_agent,
-           real_ip: real_ip
-         )}
+    if PortalWeb.Authentication.client_sign_in?(sign_in_params),
+      do: {:ok, redirect(socket, to: ~p"/sign_in?#{sign_in_params}")},
+      else: mount_sign_up(session, socket)
+  end
+
+  defp mount_sign_up(session, socket) do
+    sign_up_browser_id = PortalWeb.Cookie.SignUpBrowser.from_session(session)
+
+    socket =
+      assign(socket,
+        page_title: "Sign Up",
+        hide_data_residency_footer: true,
+        step: :choose,
+        form: email_form(%{}),
+        trigger_submit: false,
+        error_message: nil,
+        turnstile_error: nil,
+        idp_identity: identity_from_session(session),
+        existing_accounts: [],
+        query_params: %{},
+        website_attribution: PortalWeb.WebsiteAttribution.fetch(session),
+        sign_up_browser_id: sign_up_browser_id,
+        survey_seed: sign_up_browser_id || :crypto.strong_rand_bytes(16),
+        user_agent: Phoenix.LiveView.get_connect_info(socket, :user_agent),
+        real_ip: PortalWeb.Authentication.real_ip(socket)
+      )
+
+    {:ok, socket, temporary_assigns: [form: %Phoenix.HTML.Form{}]}
+  end
+
+  def handle_params(_params, _uri, %{assigns: %{live_action: :pending}} = socket) do
+    {:noreply, assign(socket, step: :pending_review)}
+  end
+
+  def handle_params(_params, _uri, %{assigns: %{live_action: :different_browser}} = socket) do
+    {:noreply, assign(socket, step: :different_browser)}
+  end
+
+  def handle_params(_params, _uri, %{assigns: %{live_action: action}} = socket)
+      when action in [:google, :github, :email] do
+    provider = Atom.to_string(action)
+
+    case socket.assigns.idp_identity do
+      %{provider: ^provider} = identity ->
+        if identity_expired?(identity) do
+          {:noreply, sign_up_error(socket, idp_session_error(provider))}
+        else
+          {:noreply, start_idp_sign_up(socket, identity)}
+        end
 
       _ ->
-        socket =
-          assign(socket,
-            page_title: "Sign Up",
-            step: :choose,
-            form: registration_form(%{}),
-            account: nil,
-            provider: nil,
-            google_provider: nil,
-            actor: nil,
-            error_message: nil,
-            google_identity: identity_from_session(session),
-            existing_accounts: [],
-            website_attribution: website_attribution,
-            user_agent: user_agent,
-            real_ip: real_ip
-          )
-
-        {:ok, socket, temporary_assigns: [form: %Phoenix.HTML.Form{}]}
+        {:noreply, sign_up_error(socket, idp_session_error(provider))}
     end
   end
 
-  def handle_params(%{"token" => token}, _uri, %{assigns: %{live_action: :verify}} = socket) do
-    if connected?(socket) do
-      {:noreply, handle_verified_sign_up_token(socket, token)}
-    else
-      {:noreply, socket}
-    end
-  end
+  def handle_params(params, _uri, socket),
+    do: {:noreply, assign(socket, step: :choose, query_params: params, form: email_form(%{}))}
 
-  def handle_params(_params, _uri, %{assigns: %{live_action: :verify}} = socket) do
-    {:noreply, push_navigate(socket, to: ~p"/sign_up")}
-  end
+  # ── Verified identity in the session ─────────────────────────────────────────
 
-  def handle_params(_params, _uri, %{assigns: %{live_action: :google}} = socket) do
-    identity = socket.assigns.google_identity
-
-    if is_nil(identity) or identity_expired?(identity) do
-      {:noreply, sign_up_error(socket, @google_session_error)}
-    else
-      {:noreply, start_google_sign_up(socket, identity)}
-    end
-  end
-
-  def handle_params(_params, _uri, %{assigns: %{live_action: :fill_form}} = socket) do
-    {:noreply, assign(socket, step: :fill_form, form: registration_form(%{}))}
-  end
-
-  def handle_params(_params, _uri, socket), do: {:noreply, assign(socket, step: :choose)}
-
-  # ── Google identity session ──────────────────────────────────────────────────
-
-  def session_key, do: @google_sign_up_session_key
+  @spec session_key() :: String.t()
+  def session_key, do: @idp_sign_up_session_key
 
   # Only what registration needs; the picture URL alone can be 2 KB and the
-  # first Google sign-in fills the rest in through the identity upsert.
-  @spec session_identity(PortalWeb.OIDC.IdentityProfile.t()) :: map()
-  def session_identity(%PortalWeb.OIDC.IdentityProfile{} = profile) do
+  # first provider sign-in fills the rest in through the identity upsert.
+  @spec session_identity(PortalWeb.OIDC.IdentityProfile.t(), String.t(), String.t() | nil) ::
+          map()
+  def session_identity(
+        %PortalWeb.OIDC.IdentityProfile{} = profile,
+        provider,
+        workspace_domain \\ nil
+      )
+      when provider in @idp_sign_up_providers do
     %{
+      "provider" => provider,
       "email" => profile.email,
       "issuer" => profile.issuer,
       "idp_id" => profile.idp_id,
       "name" => profile.profile_attrs["name"],
       "given_name" => profile.profile_attrs["given_name"],
       "family_name" => profile.profile_attrs["family_name"],
-      "expires_at" => System.os_time(:second) + @google_sign_up_max_age
+      "workspace_domain" => workspace_domain,
+      "expires_at" => System.os_time(:second) + @idp_sign_up_max_age
     }
   end
 
-  defp identity_from_session(session) do
-    case Map.get(session, @google_sign_up_session_key) do
+  @doc """
+  The session identity for an email verified by a sign-up link. It carries the website
+  attribution from the link, which the browser that requested it held at the time.
+  """
+  @spec email_session_identity(String.t(), map() | nil) :: map()
+  def email_session_identity(email, website_attribution) when is_binary(email) do
+    %{
+      "provider" => "email",
+      "email" => email,
+      "website_attribution" => website_attribution,
+      "expires_at" => System.os_time(:second) + @email_sign_up_max_age
+    }
+  end
+
+  @doc """
+  Returns the verified identity stored in the session for a sign-up, by
+  `PortalWeb.OIDCController` for Google and GitHub or by `PortalWeb.SignUpController` for
+  an email link. Returns `nil` when it is missing, malformed or expired.
+  """
+  @spec identity_from_session(map()) :: map() | nil
+  def identity_from_session(session) do
+    case Map.get(session, @idp_sign_up_session_key) do
+      %{"provider" => "email", "email" => email, "expires_at" => expires_at} = identity
+      when is_binary(email) and is_integer(expires_at) ->
+        %{
+          provider: "email",
+          email: email,
+          issuer: nil,
+          idp_id: nil,
+          expires_at: expires_at,
+          workspace_domain: nil,
+          website_attribution: valid_attribution(identity["website_attribution"]),
+          profile_attrs: %{"email" => email}
+        }
+        |> unless_expired()
+
       %{
+        "provider" => provider,
         "email" => email,
         "issuer" => issuer,
         "idp_id" => idp_id,
         "expires_at" => expires_at
       } = identity
-      when is_binary(email) and is_binary(issuer) and is_binary(idp_id) and
-             is_integer(expires_at) ->
-        identity = %{
-          email: email,
-          issuer: issuer,
-          idp_id: idp_id,
-          expires_at: expires_at,
-          profile_attrs: Map.take(identity, ~w[email name given_name family_name])
-        }
-
-        if identity_expired?(identity) do
-          nil
-        else
-          identity
+      when provider in @idp_sign_up_providers and is_binary(email) and is_binary(issuer) and
+             is_binary(idp_id) and is_integer(expires_at) ->
+        if valid_session_domain?(provider, identity) do
+          %{
+            provider: provider,
+            email: email,
+            issuer: issuer,
+            idp_id: idp_id,
+            expires_at: expires_at,
+            workspace_domain: Map.get(identity, "workspace_domain"),
+            profile_attrs: Map.take(identity, ~w[email name given_name family_name])
+          }
+          |> unless_expired()
         end
 
       _ ->
@@ -205,233 +229,257 @@ defmodule PortalWeb.SignUp do
     end
   end
 
-  # ── Render ────────────────────────────────────────────────────────────────────
+  defp unless_expired(identity), do: if(identity_expired?(identity), do: nil, else: identity)
 
-  def render(%{live_action: :verify} = assigns) do
-    ~H"""
-    <.verifying :if={@step == :verifying} />
-    <.sign_up_error :if={@step == :error} error_message={@error_message} />
-    <.welcome
-      :if={@step == :account_created}
-      account={@account}
-      provider={@provider}
-      google_provider={@google_provider}
-      actor={@actor}
-    />
-    """
-  end
+  defp valid_attribution(attribution) when is_map(attribution), do: attribution
+  defp valid_attribution(_attribution), do: nil
+
+  defp valid_session_domain?("google", %{"workspace_domain" => domain}),
+    do: is_nil(domain) or (is_binary(domain) and domain != "")
+
+  defp valid_session_domain?("google", _identity), do: false
+  defp valid_session_domain?(_provider, _identity), do: true
+
+  # ── Render ────────────────────────────────────────────────────────────────────
 
   def render(assigns) do
     ~H"""
     <Core.flash flash={@flash} kind={:error} />
     <Core.flash flash={@flash} kind={:info} />
 
-    <.method_chooser :if={@step == :choose} />
-    <.sign_up_form :if={@step == :fill_form} form={@form} />
-    <.google_sign_up_form
-      :if={@step == :google_form}
+    <.chooser
+      :if={@step == :choose}
       form={@form}
-      email={@google_identity.email}
+      turnstile_error={@turnstile_error}
+      query_params={@query_params}
+      website_attribution={@website_attribution}
     />
-    <.existing_accounts :if={@step == :existing_accounts} accounts={@existing_accounts} />
+    <.details_form
+      :if={@step == :idp_form}
+      form={@form}
+      email={@idp_identity.email}
+      provider={@idp_identity.provider}
+      trigger_submit={@trigger_submit}
+      survey_seed={@survey_seed}
+    />
+    <.existing_accounts
+      :if={@step == :existing_accounts}
+      accounts={@existing_accounts}
+      provider={@idp_identity && @idp_identity.provider}
+    />
     <.email_sent :if={@step == :email_sent} />
+    <.pending_review :if={@step == :pending_review} />
+    <.different_browser :if={@step == :different_browser} />
     <.sign_up_error :if={@step == :error} error_message={@error_message} />
-    <.welcome
-      :if={@step == :account_created}
-      account={@account}
-      provider={@provider}
-      google_provider={@google_provider}
-      actor={@actor}
-    />
     """
   end
 
   # ── Components ────────────────────────────────────────────────────────────────
 
-  defp sign_up_form(assigns) do
+  attr :form, :any, required: true
+  attr :turnstile_error, :string, default: nil
+  attr :query_params, :map, required: true
+  attr :website_attribution, :map, default: nil
+
+  defp chooser(assigns) do
     ~H"""
-    <.step_header title="Create your organization" subtitle="Set up Firezone and become the admin for your team.">
-      <:icon><Core.icon name="ri-building-line" class="w-6 h-6 text-brand" /></:icon>
-    </.step_header>
+    <.step_header title="Let's get started!" subtitle="Set up Firezone for you or your team." />
 
-    <.form id="sign-up-form" for={@form} phx-submit="submit" phx-change="validate" class="flex flex-col gap-3">
-      <Form.input
-        field={@form[:email]}
-        type="email"
-        beside_errors
-        label="Work Email"
-        placeholder="E.g. foo@example.com"
-        required
-        autofocus
-        phx-debounce="blur"
-      />
+    <.region_picker query_params={@query_params} website_attribution={@website_attribution} />
 
-      <.inputs_for :let={account} field={@form[:account]}>
-        <Form.input
-          field={account[:name]}
-          type="text"
-          beside_errors
-          label="Organization Name"
-          placeholder="E.g. Example Corp"
-          required
-          phx-debounce="blur"
-        />
-      </.inputs_for>
+    <Turnstile.widget id="sign-up-turnstile-widget" />
 
-      <.inputs_for :let={actor} field={@form[:actor]}>
-        <Form.input
-          field={actor[:name]}
-          type="text"
-          beside_errors
-          label="Your Name"
-          placeholder="E.g. John Smith"
-          required
-          phx-debounce="blur"
-        />
-        <Form.input field={actor[:type]} type="hidden" />
-      </.inputs_for>
+    <div id="sign-up-options" role="group" aria-label="Sign up options" class="flex flex-col gap-2">
+      <.form for={%{}} id="google-sign-up" action={~p"/sign_up/google"} method="post">
+        <Turnstile.token_input id="google-turnstile-token" />
+        <button type="submit" class={option_button_style()}>
+          <Core.provider_icon provider="google" size="md" />
+          <span class="flex-1 text-left">Continue with <strong>Google</strong></span>
+          <.option_arrow />
+        </button>
+      </.form>
 
-      <.survey_fields form={@form} />
+      <.form for={%{}} id="github-sign-up" action={~p"/sign_up/github"} method="post">
+        <Turnstile.token_input id="github-turnstile-token" />
+        <button type="submit" class={option_button_style()}>
+          <Core.provider_icon provider="github" size="md" />
+          <span class="flex-1 text-left">Continue with <strong>GitHub</strong></span>
+          <.option_arrow />
+        </button>
+      </.form>
 
+      <button
+        id="email-sign-up-toggle"
+        type="button"
+        aria-controls="email-link-form"
+        aria-expanded={to_string(email_form_open?(@form, @turnstile_error))}
+        phx-click={
+          JS.toggle_class("hidden", to: "#email-link-form")
+          |> JS.toggle_attribute({"aria-expanded", "true", "false"})
+          |> JS.focus(to: "#email_form_email")
+        }
+        class={option_button_style()}
+      >
+        <Core.icon name="ri-mail-line" class="w-5 h-5" />
+        <span class="flex-1 text-left">Continue with <strong>Email</strong></span>
+        <.option_arrow />
+      </button>
+    </div>
+
+    <.form
+      id="email-link-form"
+      for={@form}
+      phx-submit="submit_email"
+      phx-change="validate_email"
+      class={["flex flex-col gap-3 mt-5", !email_form_open?(@form, @turnstile_error) && "hidden"]}
+    >
+      <div>
+        <Core.label for={@form[:email].id}>Work email</Core.label>
+        <div id="email-sign-up-row" class="flex items-start gap-2">
+          <div class="flex-1 min-w-0">
+            <Form.input
+              field={@form[:email]}
+              type="email"
+              placeholder="you@company.com"
+              required
+              phx-debounce="blur"
+            />
+          </div>
+          <button
+            type="submit"
+            phx-disable-with="Sending..."
+            class="shrink-0 px-4 py-2 rounded border border-transparent text-sm font-semibold bg-brand text-white hover:bg-brand-dark transition-colors"
+          >
+            Continue
+          </button>
+        </div>
+      </div>
+
+      <%!-- Honeypot: hidden from people, filled in by bots --%>
       <div class="absolute -left-[10000px] top-auto w-px h-px overflow-hidden" aria-hidden="true">
-        <Form.input
-          field={@form[:phone]}
+        <label for="email-sign-up-phone">Phone</label>
+        <input
+          id="email-sign-up-phone"
           type="text"
-          beside_errors
-          label="Phone"
-          placeholder="123-456-7890"
+          name="email_form[phone]"
           tabindex="-1"
           autocomplete="off"
         />
       </div>
 
-      <button
-        type="submit"
-        phx-disable-with="Sending..."
-        class="w-full py-2.5 rounded text-sm font-semibold bg-brand text-white hover:bg-brand-dark transition-colors mt-1"
-      >
-        Create Account
-      </button>
+      <Turnstile.token_input id="email-turnstile-token" />
+      <p :if={@turnstile_error} id="turnstile-form-error" role="alert" class="text-sm text-error">
+        {@turnstile_error}
+      </p>
     </.form>
 
     <.terms_notice />
 
-    <.footer>
-      <p class="text-xs text-subtle leading-relaxed">
-        Prefer to use Google?
-        <Navigation.link patch={~p"/sign_up"}>Sign up with Google.</Navigation.link>
-      </p>
+    <div id="sign-in-link" class="mt-1 text-center">
       <.sign_in_links />
-    </.footer>
-    """
-  end
-
-  defp method_chooser(assigns) do
-    ~H"""
-    <.step_header title="Create your organization" subtitle="Set up Firezone and become the admin for your team.">
-      <:icon><Core.icon name="ri-building-line" class="w-6 h-6 text-brand" /></:icon>
-    </.step_header>
-
-    <div class="flex flex-col gap-2">
-      <.form for={%{}} id="google-sign-up" action={~p"/sign_up/google"} method="post">
-        <button type="submit" class={method_button_style()}>
-          <Core.provider_icon provider="google" size="md" />
-          <span class="flex-1 text-left">Sign up with <strong>Google</strong></span>
-          <Core.icon name="ri-arrow-right-s-line" class={method_button_arrow_style()} />
-        </button>
-      </.form>
-
-      <Navigation.link patch={~p"/sign_up/email"} class={method_button_style()}>
-        <span class="shrink-0 w-6 h-6 flex items-center justify-center">
-          <Core.icon name="ri-mail-line" class="w-5 h-5 text-brand" />
-        </span>
-        <span class="flex-1 text-left">Sign up with <strong>email</strong></span>
-        <Core.icon name="ri-arrow-right-s-line" class={method_button_arrow_style()} />
-      </Navigation.link>
     </div>
-
-    <.terms_notice />
-
-    <.footer>
-      <.sign_in_links />
-    </.footer>
     """
   end
 
   attr :form, :any, required: true
   attr :email, :string, required: true
+  attr :provider, :string, required: true, values: @verified_providers
+  attr :trigger_submit, :boolean, default: false
+  attr :survey_seed, :string, required: true
 
-  defp google_sign_up_form(assigns) do
+  defp details_form(assigns) do
     ~H"""
-    <.step_header title="Almost there" subtitle="Tell us about your organization to finish signing up.">
-      <:icon><Core.provider_icon provider="google" size="md" /></:icon>
-    </.step_header>
+    <.step_header title="Almost there" subtitle="Tell us about your organization to finish signing up." />
 
-    <.form
-      id="google-sign-up-form"
-      for={@form}
-      phx-submit="submit_google"
-      phx-change="validate"
-      class="flex flex-col gap-3"
+    <.selected_region />
+
+    <div
+      id={"#{@provider}-sign-up"}
+      class="group/submit"
+      data-submitting={@trigger_submit}
+      inert={@trigger_submit}
     >
-      <div>
-        <label class="block text-sm font-medium text-heading mb-1">Work Email</label>
-        <div class="w-full px-3 py-2 text-sm rounded border bg-raised border-border text-body flex items-center gap-2">
-          <Core.icon name="ri-checkbox-circle-line" class="w-4 h-4 text-brand shrink-0" />
-          <span class="truncate">{@email}</span>
-          <span class="ml-auto text-xs text-subtle shrink-0">Verified by Google</span>
-        </div>
-      </div>
-
-      <.inputs_for :let={account} field={@form[:account]}>
-        <Form.input
-          field={account[:name]}
-          type="text"
-          beside_errors
-          label="Organization Name"
-          placeholder="E.g. Example Corp"
-          required
-          autofocus
-          phx-debounce="blur"
-        />
-      </.inputs_for>
-
-      <.inputs_for :let={actor} field={@form[:actor]}>
-        <Form.input
-          field={actor[:name]}
-          type="text"
-          beside_errors
-          label="Your Name"
-          placeholder="E.g. John Smith"
-          required
-          phx-debounce="blur"
-        />
-      </.inputs_for>
-
-      <.survey_fields form={@form} />
-
-      <button
-        type="submit"
-        phx-disable-with="Creating..."
-        class="w-full py-2.5 rounded text-sm font-semibold bg-brand text-white hover:bg-brand-dark transition-colors mt-1"
+      <.form
+        id={"#{@provider}-sign-up-form"}
+        for={@form}
+        action={~p"/sign_up/#{@provider}/complete"}
+        method="post"
+        phx-submit="submit_identity"
+        phx-change="validate"
+        phx-trigger-action={@trigger_submit}
+        class="flex flex-col gap-3"
       >
-        Create Account
-      </button>
-    </.form>
+        <div>
+          <label class="block text-sm font-medium text-heading mb-1">Work email</label>
+          <div class="w-full px-3 py-2 text-sm rounded border bg-raised border-border text-body flex items-center gap-2">
+            <Core.icon name="ri-checkbox-circle-line" class="w-4 h-4 text-brand shrink-0" />
+            <span class="truncate">{@email}</span>
+            <span class="ml-auto text-xs text-subtle shrink-0">{verified_label(@provider)}</span>
+          </div>
+        </div>
+
+        <.inputs_for :let={account} field={@form[:account]}>
+          <Form.input
+            field={account[:name]}
+            type="text"
+            beside_errors
+            label="Organization name"
+            placeholder="E.g. Example Corp"
+            required
+            autofocus
+            phx-debounce="blur"
+          />
+        </.inputs_for>
+
+        <.inputs_for :let={actor} field={@form[:actor]}>
+          <Form.input
+            field={actor[:name]}
+            type="text"
+            beside_errors
+            label="Your name"
+            placeholder="E.g. John Smith"
+            required
+            phx-debounce="blur"
+          />
+        </.inputs_for>
+
+        <.survey_fields form={@form} seed={@survey_seed} />
+
+        <button
+          type="submit"
+          class={[
+            "w-full py-2.5 rounded text-sm font-semibold bg-brand text-white hover:bg-brand-dark transition-colors mt-1",
+            "phx-submit-loading:opacity-75 group-data-submitting/submit:opacity-75"
+          ]}
+        >
+          <span class="phx-submit-loading:hidden group-data-submitting/submit:hidden">Create organization</span>
+          <span class="hidden phx-submit-loading:inline group-data-submitting/submit:inline">
+            Creating organization…
+          </span>
+        </button>
+      </.form>
+    </div>
 
     <.terms_notice />
 
-    <.footer>
-      <p class="text-xs text-subtle leading-relaxed">
-        Wrong Google account?
+    <div id="start-over-link" class="mt-1 text-center">
+      <p class="text-sm text-subtle leading-relaxed">
+        {wrong_identity_prompt(@provider)}
         <Navigation.link href={~p"/sign_up"}>Start over.</Navigation.link>
       </p>
-    </.footer>
+    </div>
     """
   end
 
+  defp verified_label("email"), do: "Email verified"
+  defp verified_label(provider), do: "Verified by #{provider_name(provider)}"
+
+  defp wrong_identity_prompt("email"), do: "Wrong email?"
+  defp wrong_identity_prompt(provider), do: "Wrong #{provider_name(provider)} account?"
+
   @referral_source_options [
     {"Google / web search", "search"},
+    {"AI / LLM (ChatGPT, Claude, etc.)", "ai_llm"},
     {"GitHub", "github"},
     {"Reddit", "reddit"},
     {"Hacker News", "hacker_news"},
@@ -485,16 +533,17 @@ defmodule PortalWeb.SignUp do
   ]
 
   attr :form, :any, required: true
+  attr :seed, :string, required: true
 
   defp survey_fields(assigns) do
     assigns =
       assign(assigns,
-        referral_source_options: @referral_source_options,
-        motivation_options: @motivation_options,
-        use_case_options: @use_case_options,
-        role_options: @role_options,
-        previous_solution_options: @previous_solution_options,
-        other_max_length: Portal.Account.Metadata.SignUpSurvey.other_max_length()
+        referral_source_options: shuffle_options(@referral_source_options, assigns.seed),
+        motivation_options: shuffle_options(@motivation_options, assigns.seed),
+        use_case_options: shuffle_options(@use_case_options, assigns.seed),
+        role_options: shuffle_options(@role_options, assigns.seed),
+        previous_solution_options: shuffle_options(@previous_solution_options, assigns.seed),
+        other_max_length: Portal.SignUpSurvey.other_max_length()
       )
 
     ~H"""
@@ -592,12 +641,13 @@ defmodule PortalWeb.SignUp do
   end
 
   attr :accounts, :list, required: true
+  attr :provider, :string, default: nil
 
   defp existing_accounts(assigns) do
     ~H"""
-    <.step_header title="You already have an account" subtitle="Your Google email is the owner of the organizations below. Sign in to continue.">
-      <:icon><Core.icon name="ri-building-line" class="w-6 h-6 text-brand" /></:icon>
-    </.step_header>
+    <.step_header
+      title="You already have an account"
+      subtitle={"#{owner_prefix(@provider)} is the owner of the organizations below. Sign in to continue."} />
 
     <div class="flex flex-col gap-2">
       <Navigation.link :for={account <- @accounts} href={~p"/#{account}/sign_in"} class={method_button_style()}>
@@ -609,43 +659,139 @@ defmodule PortalWeb.SignUp do
     <.footer>
       <p class="text-xs text-subtle leading-relaxed">
         Want a separate organization?
-        <Navigation.link patch={~p"/sign_up/email"}>Sign up with a different email.</Navigation.link>
+        <Navigation.link patch={~p"/sign_up"}>Sign up with a different email.</Navigation.link>
       </p>
     </.footer>
     """
   end
 
-  attr :title, :string, required: true
-  attr :subtitle, :string, required: true
-  attr :variant, :string, default: "brand", values: ~w[brand error]
-  slot :icon, required: true
+  defp owner_prefix("email"), do: "Your email"
+  defp owner_prefix(provider), do: "Your #{provider_name(provider)} email"
 
-  defp step_header(assigns) do
+  attr :query_params, :map, required: true
+  attr :website_attribution, :map, default: nil
+
+  defp region_picker(assigns) do
+    region = Page.data_residency_region()
+
+    query =
+      assigns.website_attribution
+      |> PortalWeb.WebsiteAttribution.query_params()
+      |> Enum.into(assigns.query_params)
+      |> Plug.Conn.Query.encode()
+
+    assigns =
+      assign(assigns,
+        region: region,
+        switchable?: Page.firezone_cloud?(region),
+        other_region_path: if(query == "", do: "/sign_up", else: "/sign_up?" <> query)
+      )
+
     ~H"""
-    <div class="flex items-center gap-3 mb-8">
-      <div class={[
-        "w-11 h-11 rounded border flex items-center justify-center shrink-0",
-        step_header_variant(@variant)
-      ]}>
-        {render_slot(@icon)}
-      </div>
-      <div>
-        <h1 class="text-xl font-bold text-heading tracking-tight">{@title}</h1>
-        <p class="text-xs text-subtle mt-0.5">{@subtitle}</p>
+    <div :if={@region != :on_prem} id="region-picker">
+      <span id="region-picker-label" class="block text-xs font-medium text-body mb-1.5">
+        Cloud Region
+      </span>
+      <ul
+        role="radiogroup"
+        aria-labelledby="region-picker-label"
+        aria-describedby="region-picker-help"
+        class="grid w-full gap-3 grid-cols-1 sm:grid-cols-2"
+      >
+        <li :for={option <- [:us, :eu]} class="flex flex-col">
+          <a
+            :if={option != @region and @switchable?}
+            id={"region-option-#{option}"}
+            href={Page.portal_url(option) <> @other_region_path}
+            class={region_option_class()}
+          >
+            <.region_option_content region={option} />
+          </a>
+          <Form.input
+            :if={option == @region or not @switchable?}
+            id={"region-option-#{option}"}
+            type="radio_button_group"
+            name="region"
+            value={option}
+            checked={option == @region}
+            disabled={option != @region}
+          />
+          <label
+            :if={option == @region or not @switchable?}
+            for={"region-option-#{option}"}
+            class={[region_option_class(), "peer-disabled:cursor-default"]}
+          >
+            <.region_option_content region={option} />
+          </label>
+        </li>
+      </ul>
+      <p id="region-picker-help" class="mt-1.5 mb-6 text-xs text-subtle">
+        Changing regions later requires scheduled downtime.
+        <Navigation.link
+          href="https://www.firezone.dev/kb/architecture/regional-availability"
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          Learn about regional availability
+        </Navigation.link>
+      </p>
+    </div>
+    """
+  end
+
+  defp selected_region(assigns) do
+    assigns = assign(assigns, :region, Page.data_residency_region())
+
+    ~H"""
+    <div :if={@region != :on_prem} id="selected-region" class="mb-6">
+      <span class="block text-xs font-medium text-body mb-1.5">Cloud Region</span>
+      <div class="flex flex-wrap items-center gap-x-2 gap-y-1">
+        <Core.icon name="ri-checkbox-circle-fill" class="w-4 h-4 text-brand shrink-0" />
+        <Page.residency_flag region={@region} class="w-6 h-auto shadow-sm" />
+        <span class="text-sm font-semibold text-heading">{Page.data_residency_name(@region)}</span>
       </div>
     </div>
     """
   end
 
-  defp step_header_variant("brand"), do: "bg-brand/10 border-brand/20"
+  attr :region, :atom, required: true
 
-  defp step_header_variant("error"),
-    do: "bg-danger/10 border-danger/20"
+  defp region_option_content(assigns) do
+    ~H"""
+    <div class="block min-w-0">
+      <div class="w-full font-semibold mb-1 text-xs flex items-center gap-2 whitespace-nowrap">
+        <span class="shrink-0 w-8 h-[22px] flex items-center">
+          <Page.residency_flag region={@region} class="w-8 h-auto shadow-sm" />
+        </span>
+        {Page.data_residency_name(@region)}
+      </div>
+      <div class="w-full text-[10px] whitespace-nowrap">{region_option_description(@region)}</div>
+    </div>
+    """
+  end
+
+  defp region_option_description(:us), do: "Data is stored in Iowa and Arizona"
+  defp region_option_description(:eu), do: "Data is stored in Sweden and France"
+
+  defp region_option_class do
+    "inline-flex items-center justify-between w-full h-full p-3 text-body bg-surface border border-border rounded cursor-pointer peer-checked:border-brand peer-checked:text-brand hover:text-heading hover:bg-raised transition-colors"
+  end
+
+  attr :title, :string, required: true
+  attr :subtitle, :string, required: true
+  defp step_header(assigns) do
+    ~H"""
+    <div class="text-center mb-6">
+      <h1 class="text-2xl font-bold text-heading tracking-tight">{@title}</h1>
+      <p class="text-sm text-subtle mt-1.5">{@subtitle}</p>
+    </div>
+    """
+  end
 
   defp terms_notice(assigns) do
     ~H"""
     <div class="mt-2 pt-2 text-center">
-      <p class="text-xs text-subtle mt-1.5">
+      <p id="terms-notice" class="text-sm text-subtle mt-1.5">
         By signing up you agree to our <Navigation.link
           href="https://www.firezone.dev/terms"
         >Terms of Use</Navigation.link>.
@@ -666,13 +812,8 @@ defmodule PortalWeb.SignUp do
 
   defp sign_in_links(assigns) do
     ~H"""
-    <p class="text-xs text-subtle leading-relaxed">
-      Organization already have an account?
-      <Navigation.link href={~p"/sign_in"}>Sign in here.</Navigation.link>
-    </p>
-    <p class="text-xs text-subtle leading-relaxed">
-      Not sure where to start?
-      <Navigation.link href={~p"/getting_started"}>Let's get started.</Navigation.link>
+    <p class="text-sm text-subtle leading-relaxed">
+      Already have an account? <Navigation.link href={~p"/sign_in"}>Sign in</Navigation.link>
     </p>
     """
   end
@@ -681,59 +822,66 @@ defmodule PortalWeb.SignUp do
     "w-full flex items-center gap-3 px-4 py-3 rounded border-2 border-border bg-surface hover:border-brand hover:shadow-sm transition-all duration-150 group text-sm font-medium text-heading"
   end
 
+  # Matches the provider buttons on the account sign-in page.
+  defp option_button_style do
+    "w-full flex items-center gap-3 px-4 py-3 rounded border-2 border-border bg-surface hover:border-brand hover:shadow-sm aria-expanded:border-brand aria-expanded:bg-brand-muted transition-all duration-150 group text-sm font-medium text-heading"
+  end
+
+  defp option_arrow(assigns) do
+    ~H"""
+    <Core.icon
+      name="ri-arrow-right-s-line"
+      class="w-5 h-5 text-subtle group-hover:text-brand group-hover:translate-x-0.5 transition-all shrink-0"
+    />
+    """
+  end
+
+  # The email form opens in the browser when the Email tile is clicked. It stays open once
+  # the person has typed in it or a submission failed, so errors are never hidden.
+  defp email_form_open?(form, turnstile_error), do: form.params != %{} or turnstile_error != nil
+
   defp method_button_arrow_style do
     "w-5 h-5 text-subtle group-hover:text-brand group-hover:translate-x-0.5 transition-all shrink-0"
   end
 
   defp email_sent(assigns) do
     ~H"""
-    <.step_header title="Check your email" subtitle="We've sent a sign-up link to your inbox.">
-      <:icon><Core.icon name="ri-mail-line" class="w-5 h-5 text-brand" /></:icon>
-    </.step_header>
+    <.step_header title="Check your email" subtitle="We've sent you a link to finish signing up." />
 
     <div class="rounded border border-border bg-raised p-4 mb-6">
-      <p class="text-xs font-semibold text-body uppercase tracking-widest mb-4">
-        What happens next
-      </p>
       <ol class="space-y-4">
         <li class="flex gap-3">
-          <div class="shrink-0 w-6 h-6 rounded-full bg-brand/10 border border-brand/20 flex items-center justify-center">
-            <span class="text-xs font-bold text-brand">1</span>
-          </div>
+          <.step_number>1</.step_number>
           <div>
-            <p class="text-sm font-medium text-heading">Open the email from Firezone</p>
+            <p class="text-sm font-medium text-heading">Open "Finish signing up"</p>
             <p class="text-xs text-subtle mt-0.5 leading-relaxed">
-              Check your inbox (and spam folder) for a message with subject "Complete your Firezone sign up".
+              It should arrive within a minute or two. Check your spam folder too.
             </p>
           </div>
         </li>
         <li class="flex gap-3">
-          <div class="shrink-0 w-6 h-6 rounded-full bg-brand/10 border border-brand/20 flex items-center justify-center">
-            <span class="text-xs font-bold text-brand">2</span>
-          </div>
+          <.step_number>2</.step_number>
           <div>
-            <p class="text-sm font-medium text-heading">Click the verification link</p>
+            <p class="text-sm font-medium text-heading">Use this browser</p>
             <p class="text-xs text-subtle mt-0.5 leading-relaxed">
-              The link will verify your email and automatically create your organization. It expires in 24 hours.
+              For your security, the link only works here. It expires in 24 hours.
             </p>
           </div>
         </li>
         <li class="flex gap-3">
-          <div class="shrink-0 w-6 h-6 rounded-full bg-brand/10 border border-brand/20 flex items-center justify-center">
-            <span class="text-xs font-bold text-brand">3</span>
-          </div>
+          <.step_number>3</.step_number>
           <div>
-            <p class="text-sm font-medium text-heading">Sign in and invite your team</p>
+            <p class="text-sm font-medium text-heading">Tell us about your organization</p>
             <p class="text-xs text-subtle mt-0.5 leading-relaxed">
-              You'll land in your account, ready to add users and set up access.
+              A few quick details, then you're in.
             </p>
           </div>
         </li>
       </ol>
     </div>
 
-    <div class="pt-6 border-t border-border text-center">
-      <p class="text-xs text-subtle">
+    <div id="email-sent-footer" class="text-center">
+      <p class="text-sm text-subtle">
         Wrong address or didn't receive it?
         <Navigation.link href={~p"/sign_up"}>Start over.</Navigation.link>
       </p>
@@ -741,119 +889,85 @@ defmodule PortalWeb.SignUp do
     """
   end
 
-  defp welcome(assigns) do
-    ~H"""
-    <.step_header title="Your account has been created!" subtitle="You're all set. Sign in to get started.">
-      <:icon><Core.icon name="ri-checkbox-circle-line" class="w-5 h-5 text-brand" /></:icon>
-    </.step_header>
+  slot :inner_block, required: true
 
-    <div class="rounded border border-border bg-raised p-4 mb-4">
-      <dl class="space-y-3">
-        <div class="flex justify-between items-baseline">
-          <dt class="text-xs font-medium text-subtle">Account Name</dt>
-          <dd class="text-sm text-body font-medium">{@account.name}</dd>
-        </div>
-        <div class="flex justify-between items-baseline">
-          <dt class="text-xs font-medium text-subtle">Account Slug</dt>
-          <dd class="text-sm text-body font-medium">{@account.slug}</dd>
-        </div>
-        <div class="flex justify-between items-baseline">
-          <dt class="text-xs font-medium text-subtle">Sign In URL</dt>
-          <dd class="text-sm text-body font-medium">
-            <Navigation.link href={~p"/#{@account}"}>
-              {url(~p"/#{@account}")}
-            </Navigation.link>
-          </dd>
-        </div>
-      </dl>
+  defp step_number(assigns) do
+    ~H"""
+    <div class="shrink-0 w-6 h-6 rounded-full bg-brand/10 border border-brand/20 flex items-center justify-center">
+      <span class="text-xs font-bold text-brand">{render_slot(@inner_block)}</span>
     </div>
+    """
+  end
+
+  defp pending_review(assigns) do
+    ~H"""
+    <.step_header
+      title="Thanks for signing up"
+      subtitle="Your account is being created. We are checking a few things first." />
+
+    <div class="rounded border border-border bg-raised p-4 mb-6">
+      <p class="text-sm text-body leading-relaxed">
+        This can take up to 24 hours. We will email you when your account is ready.
+        You can close this page.
+      </p>
+    </div>
+    """
+  end
+
+  defp different_browser(assigns) do
+    ~H"""
+    <.step_header
+      title="Open this link in the same browser"
+      subtitle="For your security, sign-up links only work in the browser that requested them." />
 
     <div class="rounded border border-border bg-raised p-4 mb-6">
       <p class="text-xs font-semibold text-body uppercase tracking-widest mb-3">
-        Next Steps
+        What you can do
       </p>
       <ul class="space-y-2">
-        <li class="flex items-center gap-3">
-          <span class="shrink-0 w-5 h-5 bg-brand/10 text-brand rounded-full flex items-center justify-center text-xs font-semibold">
-            1
-          </span>
+        <li class="flex items-start gap-2.5">
+          <Core.icon
+            name="ri-arrow-right-s-line"
+            class="w-3.5 h-3.5 mt-0.5 shrink-0 text-subtle"
+          />
           <span class="text-sm text-body">
-            <Navigation.website_link path="/kb/client-apps">Download the Firezone Client</Navigation.website_link>
-            for your platform
+            Open the link from your email in the browser where you entered your email address.
           </span>
         </li>
-        <li class="flex items-center gap-3">
-          <span class="shrink-0 w-5 h-5 bg-brand/10 text-brand rounded-full flex items-center justify-center text-xs font-semibold">
-            2
-          </span>
+        <li class="flex items-start gap-2.5">
+          <Core.icon
+            name="ri-arrow-right-s-line"
+            class="w-3.5 h-3.5 mt-0.5 shrink-0 text-subtle"
+          />
           <span class="text-sm text-body">
-            <Navigation.website_link path="/kb/quickstart">View the Quickstart Guide</Navigation.website_link>
-            to get started
+            Can't get back to that browser? Start again here and we'll email you a new link.
+          </span>
+        </li>
+        <li class="flex items-start gap-2.5">
+          <Core.icon
+            name="ri-arrow-right-s-line"
+            class="w-3.5 h-3.5 mt-0.5 shrink-0 text-subtle"
+          />
+          <span class="text-sm text-body">
+            Already finished signing up?
+            <Navigation.link href={~p"/sign_in"}>Sign in here.</Navigation.link>
           </span>
         </li>
       </ul>
     </div>
 
     <Navigation.link
-      :if={@google_provider}
-      href={~p"/#{@account}/sign_in/google/#{@google_provider.id}"}
+      href={~p"/sign_up"}
       class="block w-full py-2.5 rounded text-sm font-semibold text-center bg-brand text-white hover:bg-brand-dark transition-colors"
     >
-      Sign In with Google
+      Start again
     </Navigation.link>
-
-    <.form
-      :if={is_nil(@google_provider)}
-      for={%{}}
-      id="sign-in-form"
-      as={:email}
-      action={~p"/#{@account}/sign_in/email_otp/#{@provider}"}
-      method="post"
-    >
-      <Form.input type="hidden" name="email[email]" value={@actor.email} />
-      <button
-        type="submit"
-        class="w-full py-2.5 rounded text-sm font-semibold bg-brand text-white hover:bg-brand-dark transition-colors"
-      >
-        Sign In
-      </button>
-    </.form>
-    """
-  end
-
-  defp verifying(assigns) do
-    ~H"""
-    <.step_header title="Verifying your sign-up link…" subtitle="This will only take a moment.">
-      <:icon><Core.icon name="ri-loader-4-line" class="w-5 h-5 text-brand animate-spin" /></:icon>
-    </.step_header>
-
-    <div class="rounded border border-border bg-raised p-4 mb-6">
-      <p class="text-xs font-semibold text-body uppercase tracking-widest mb-3">
-        What's happening
-      </p>
-      <ol class="space-y-3">
-        <li class="flex items-center gap-3">
-          <span class="shrink-0 w-5 h-5 bg-brand/10 text-brand rounded-full flex items-center justify-center text-xs font-semibold">
-            1
-          </span>
-          <span class="text-sm text-body">Verifying your sign-up link</span>
-        </li>
-        <li class="flex items-center gap-3">
-          <span class="shrink-0 w-5 h-5 bg-page text-subtle rounded-full flex items-center justify-center text-xs font-semibold">
-            2
-          </span>
-          <span class="text-sm text-subtle">Creating your account</span>
-        </li>
-      </ol>
-    </div>
     """
   end
 
   defp sign_up_error(assigns) do
     ~H"""
-    <.step_header title="Something went wrong" subtitle="We weren't able to complete your sign up." variant="error">
-      <:icon><Core.icon name="ri-error-warning-line" class="w-5 h-5 text-danger" /></:icon>
-    </.step_header>
+    <.step_header title="Something went wrong" subtitle="We weren't able to complete your sign up." />
 
     <div class="rounded border border-danger/30 bg-danger-light p-4 mb-6">
       <p class="text-sm text-danger">{@error_message}</p>
@@ -880,7 +994,7 @@ defmodule PortalWeb.SignUp do
           />
           <span class="text-sm text-body">
             If you already have an account,
-            <Navigation.link href={~p"/"}>sign in here.</Navigation.link>
+            <Navigation.link href={~p"/sign_in"}>sign in here.</Navigation.link>
           </span>
         </li>
         <li class="flex items-start gap-2.5">
@@ -907,78 +1021,61 @@ defmodule PortalWeb.SignUp do
 
   # ── Event handlers ────────────────────────────────────────────────────────────
 
+  def handle_event("validate_email", %{"email_form" => attrs}, socket) do
+    changeset = attrs |> PortalWeb.EmailForm.changeset() |> Map.put(:action, :validate)
+    {:noreply, assign(socket, form: to_form(changeset, as: :email_form), turnstile_error: nil)}
+  end
+
+  def handle_event("submit_email", %{"email_form" => attrs} = params, socket) do
+    if honeypot_filled?(attrs) do
+      log_honeypot_hit(attrs, socket.assigns.user_agent, socket.assigns.real_ip)
+      {:noreply, assign(socket, step: :email_sent)}
+    else
+      changeset = attrs |> PortalWeb.EmailForm.changeset() |> Map.put(:action, :insert)
+      {:noreply, submit_email(socket, changeset, params["cf-turnstile-response"])}
+    end
+  end
+
   def handle_event("validate", %{"registration" => attrs}, socket) do
     changeset = socket |> registration_changeset(attrs) |> Map.put(:action, :validate)
     {:noreply, assign(socket, form: to_form(changeset, as: :registration))}
   end
 
-  def handle_event("submit", %{"registration" => attrs}, socket) do
-    attrs = normalize_registration_attrs(attrs)
-
-    if honeypot_filled?(attrs) do
-      log_honeypot_hit(attrs, socket.assigns.user_agent, socket.assigns.real_ip)
-      {:noreply, assign(socket, step: :email_sent)}
-    else
-      changeset = socket |> registration_changeset(attrs) |> Map.put(:action, :insert)
-      {:noreply, apply_registration(socket, changeset)}
-    end
-  end
-
-  # Only the Google step may create an account without an email round trip, and
-  # the email must come from the verified identity. A connected LiveView outlives
-  # the session entry, so the proof expiry is checked again here.
+  # Only the details step may create an account, and the email must come from the
+  # verified identity. A connected LiveView outlives the session entry, so the
+  # identity's expiry is checked again here.
   def handle_event(
-        "submit_google",
+        "submit_identity",
         %{"registration" => attrs},
-        %{assigns: %{step: :google_form, google_identity: %{} = identity}} = socket
+        %{assigns: %{step: :idp_form, idp_identity: %{} = identity}} = socket
       ) do
     if identity_expired?(identity) do
-      {:noreply, sign_up_error(socket, @google_session_error)}
+      {:noreply, sign_up_error(socket, idp_session_error(identity.provider))}
     else
-      changeset =
-        attrs
-        |> Map.put("email", identity.email)
-        |> registration_changeset()
-        |> Map.put(:action, :insert)
-
-      {:noreply, apply_google_registration(socket, changeset)}
+      changeset = identity_registration_changeset(identity, attrs)
+      {:noreply, apply_idp_registration(socket, changeset)}
     end
   end
 
-  def handle_event("submit_google", _params, socket) do
-    {:noreply, sign_up_error(socket, @google_session_error)}
+  def handle_event("submit_identity", _params, socket) do
+    provider = socket.assigns[:idp_identity][:provider]
+    {:noreply, sign_up_error(socket, idp_session_error(provider))}
   end
 
-  defp apply_google_registration(socket, %{valid?: true} = changeset) do
-    registration = Ecto.Changeset.apply_changes(changeset)
-
-    case Database.find_accounts_by_owner_email(registration.email) do
-      [] ->
-        registration = %{
-          email: registration.email,
-          account: %{name: registration.account.name},
-          actor: %{name: registration.actor.name},
-          identity: socket.assigns.google_identity,
-          marketing_attribution: get_in(socket.assigns.website_attribution || %{}, ["marketing"]),
-          sign_up_survey: survey_attrs(registration.sign_up_survey)
-        }
-
-        handle_registration_result(
-          socket,
-          register_account(registration, socket.assigns.user_agent, socket.assigns.real_ip),
-          socket.assigns.website_attribution
-        )
-
-      accounts ->
-        existing_accounts_step(socket, accounts)
+  # Checked here for immediate feedback. The form then posts to PortalWeb.SignUpController,
+  # which checks again under the owner email lock, creates the account and signs the admin in.
+  defp apply_idp_registration(socket, %{valid?: true} = changeset) do
+    case Database.find_accounts_by_owner_email(socket.assigns.idp_identity.email) do
+      [] -> assign(socket, form: to_form(changeset, as: :registration), trigger_submit: true)
+      accounts -> existing_accounts_step(socket, accounts)
     end
   end
 
-  defp apply_google_registration(socket, changeset) do
+  defp apply_idp_registration(socket, changeset) do
     assign(socket, form: to_form(changeset, as: :registration))
   end
 
-  defp start_google_sign_up(socket, identity) do
+  defp start_idp_sign_up(socket, identity) do
     changeset =
       registration_changeset(%{
         "email" => identity.email,
@@ -989,7 +1086,7 @@ defmodule PortalWeb.SignUp do
       sign_up_error(socket, @email_domain_error)
     else
       case Database.find_accounts_by_owner_email(identity.email) do
-        [] -> assign(socket, step: :google_form, form: to_form(changeset, as: :registration))
+        [] -> assign(socket, step: :idp_form, form: to_form(changeset, as: :registration))
         accounts -> existing_accounts_step(socket, accounts)
       end
     end
@@ -997,12 +1094,25 @@ defmodule PortalWeb.SignUp do
 
   defp identity_expired?(%{expires_at: expires_at}), do: expires_at <= System.os_time(:second)
 
+  defp idp_session_error("email") do
+    "Your sign-up link has expired or was already used in another browser session. " <>
+      "Please request a new one."
+  end
+
+  defp idp_session_error(provider) do
+    "Your #{provider_name(provider)} sign-up session is invalid or has expired. Please try again."
+  end
+
+  defp provider_name("google"), do: "Google"
+  defp provider_name("github"), do: "GitHub"
+  defp provider_name(_provider), do: "identity provider"
+
   defp existing_accounts_step(socket, accounts) do
     assign(socket, step: :existing_accounts, existing_accounts: accounts)
   end
 
-  # Validation on the Google form uses the verified email so domain errors show early.
-  defp registration_changeset(%{assigns: %{step: :google_form, google_identity: identity}}, attrs) do
+  # Validation on the details form uses the verified email so domain errors show early.
+  defp registration_changeset(%{assigns: %{step: :idp_form, idp_identity: identity}}, attrs) do
     attrs
     |> Map.put("email", identity.email)
     |> registration_changeset()
@@ -1016,23 +1126,44 @@ defmodule PortalWeb.SignUp do
     |> Registration.changeset()
   end
 
-  defp registration_form(attrs), do: to_form(registration_changeset(attrs), as: :registration)
+  defp email_form(attrs), do: attrs |> PortalWeb.EmailForm.changeset() |> to_form(as: :email_form)
 
-  defp apply_registration(socket, %{valid?: true} = changeset) do
-    registration = Ecto.Changeset.apply_changes(changeset)
-    existing_accounts = Database.find_accounts_by_owner_email(registration.email)
+  # An invalid form is sent back before the challenge is checked, so a typo does not spend
+  # the single-use token.
+  defp submit_email(socket, %{valid?: false} = changeset, _token) do
+    assign(socket, form: to_form(changeset, as: :email_form))
+  end
+
+  defp submit_email(socket, changeset, token) do
+    case Portal.Turnstile.verify(token, socket.assigns.real_ip) do
+      :ok ->
+        socket |> assign(turnstile_error: nil) |> send_sign_up_email(changeset) |> reset_turnstile()
+
+      {:error, reason} ->
+        socket
+        |> assign(form: to_form(changeset, as: :email_form), turnstile_error: Turnstile.error_message(reason))
+        |> reset_turnstile()
+    end
+  end
+
+  # The page looks the same whether or not the email owns an account, so it can't be used
+  # to find out who has one. The email itself says which happened.
+  defp send_sign_up_email(socket, changeset) do
+    email = get_field(changeset, :email)
 
     result =
-      if existing_accounts == [] do
-        send_verification_email(
-          registration.email,
-          registration.account.name,
-          registration.actor.name,
-          survey_attrs(registration.sign_up_survey),
-          socket.assigns.website_attribution
-        )
-      else
-        send_existing_accounts_email(registration.email, existing_accounts)
+      with :ok <- PublicEmailRateLimit.check(:sign_up, socket.assigns.real_ip) do
+        case Database.find_accounts_by_owner_email(email) do
+          [] ->
+            send_verification_email(
+              email,
+              socket.assigns.website_attribution,
+              socket.assigns.sign_up_browser_id
+            )
+
+          existing_accounts ->
+            send_existing_accounts_email(email, existing_accounts)
+        end
       end
 
     case result do
@@ -1040,42 +1171,38 @@ defmodule PortalWeb.SignUp do
         assign(socket, step: :email_sent)
 
       {:error, :rate_limited} ->
-        new_changeset =
-          Ecto.Changeset.add_error(changeset, :email, "Too many attempts. Please try again later.")
-
-        assign(socket, form: to_form(new_changeset, as: :registration))
+        changeset = add_error(changeset, :email, "Too many attempts. Please try again later.")
+        assign(socket, form: to_form(changeset, as: :email_form))
 
       {:error, _reason} ->
-        new_changeset =
-          Ecto.Changeset.add_error(
-            changeset,
-            :email,
-            "We were unable to send you an email. Please try again later."
-          )
-
-        assign(socket, form: to_form(new_changeset, as: :registration))
+        changeset = add_error(changeset, :email, "We were unable to send you an email. Please try again later.")
+        assign(socket, form: to_form(changeset, as: :email_form))
     end
-  end
-
-  defp apply_registration(socket, changeset) do
-    assign(socket, form: to_form(changeset, as: :registration))
   end
 
   # ── Private helpers ───────────────────────────────────────────────────────────
 
   defp normalize_registration_attrs(attrs) do
-    attrs
-    |> Map.update(
+    Map.update(
+      attrs,
       "actor",
       %{"type" => "account_admin_user"},
       &Map.put(&1, "type", "account_admin_user")
     )
-    |> Map.update("phone", "", &String.trim/1)
   end
 
-  defp honeypot_filled?(attrs), do: Map.get(attrs, "phone", "") != ""
+  defp honeypot_filled?(attrs), do: String.trim(Map.get(attrs, "phone") || "") != ""
 
-  defp survey_attrs(%Portal.Account.Metadata.SignUpSurvey{} = survey), do: Map.from_struct(survey)
+  defp reset_turnstile(%{assigns: %{step: :email_sent}} = socket), do: socket
+  defp reset_turnstile(socket), do: Turnstile.reset(socket)
+
+  defp survey_attrs(%Portal.SignUpSurvey{} = survey), do: Map.from_struct(survey)
+
+  # Seeded by the browser id so the disconnected and connected renders agree.
+  defp shuffle_options(options, seed) do
+    {other, rest} = Enum.split_with(options, &match?({_label, "other"}, &1))
+    Enum.sort_by(rest, fn {_label, value} -> :erlang.phash2({seed, value}) end) ++ other
+  end
 
   defp log_honeypot_hit(attrs, user_agent, real_ip) do
     Logger.warning("Sign-up honeypot triggered",
@@ -1101,15 +1228,14 @@ defmodule PortalWeb.SignUp do
     )
   end
 
-  @spec send_verification_email(String.t(), String.t(), String.t(), map(), map() | nil) ::
+  # The link only verifies the email. The details are filled in after it is opened.
+  @spec send_verification_email(String.t(), map() | nil, String.t() | nil) ::
           {:ok, any()} | {:error, any()}
-  defp send_verification_email(email, company_name, actor_name, sign_up_survey, website_attribution) do
+  defp send_verification_email(email, website_attribution, sign_up_browser_id) do
     payload = %{
       email: email,
-      company_name: company_name,
-      actor_name: actor_name,
-      sign_up_survey: sign_up_survey,
-      website_attribution: website_attribution
+      website_attribution: website_attribution,
+      browser: PortalWeb.Cookie.SignUpBrowser.token_claim(sign_up_browser_id)
     }
 
     token = Phoenix.Token.sign(PortalWeb.Endpoint, @sign_up_token_salt, payload)
@@ -1226,88 +1352,163 @@ defmodule PortalWeb.SignUp do
     end
   end
 
-  defp handle_verified_sign_up_token(socket, token) do
-    case verify_sign_up_token(token) do
-      {:ok, registration_claims} ->
-        complete_verified_sign_up(
-          socket,
-          registration_claims,
-          socket.assigns.user_agent,
-          socket.assigns.real_ip
-        )
+  @doc """
+  Verifies a token from the sign-up verification email and returns the registration it carries.
 
-      {:error, message} ->
-        sign_up_error(socket, message)
-    end
-  end
-
-  defp verify_sign_up_token(token) do
+  The token only counts when opened in the browser that requested it, identified by `browser_id`.
+  See `PortalWeb.Cookie.SignUpBrowser`.
+  """
+  @spec verify_sign_up_token(String.t(), String.t() | nil) ::
+          {:ok, map()} | {:error, :different_browser} | {:error, String.t()}
+  def verify_sign_up_token(token, browser_id) do
     case Phoenix.Token.verify(PortalWeb.Endpoint, @sign_up_token_salt, token,
            max_age: @sign_up_token_max_age
          ) do
       {:ok, registration_claims} ->
-        {:ok, registration_claims}
+        if PortalWeb.Cookie.SignUpBrowser.bound?(
+             Map.get(registration_claims, :browser),
+             browser_id
+           ) do
+          {:ok, registration_claims}
+        else
+          {:error, :different_browser}
+        end
 
       {:error, _} ->
         {:error, "This sign-up link is invalid or has expired."}
     end
   end
 
-  defp complete_verified_sign_up(
-         socket,
-         %{
-           email: email,
-           company_name: company_name,
-           actor_name: actor_name
-         } = registration_claims,
-         user_agent,
-         real_ip
-       ) do
-    case Database.find_account_by_owner_email(email) do
-      %Portal.Account{} = account ->
-        redirect(socket, to: ~p"/#{account}/sign_in")
+  @doc "Whether the email already owns an account."
+  @spec owner_email_registered?(String.t()) :: boolean()
+  def owner_email_registered?(email), do: Database.find_accounts_by_owner_email(email) != []
 
-      nil ->
-        registration = %{
+  @doc """
+  Creates the account for a verified email sign-up, unless the email already owns one.
+  """
+  @spec complete_email_sign_up(map(), String.t() | nil, :inet.ip_address()) ::
+          {:ok, map()} | {:error, {:account_exists, [Portal.Account.t()]}} | {:error, String.t()}
+  def complete_email_sign_up(
+        %{
           email: email,
-          account: %{name: company_name},
-          actor: %{name: actor_name},
-          marketing_attribution: get_in(registration_claims, [:website_attribution, "marketing"]),
-          sign_up_survey: Map.get(registration_claims, :sign_up_survey)
-        }
+          company_name: company_name,
+          actor_name: actor_name
+        } = registration_claims,
+        user_agent,
+        real_ip
+      ) do
+    registration = %{
+      email: email,
+      account: %{name: company_name},
+      actor: %{name: actor_name},
+      marketing_attribution: get_in(registration_claims, [:website_attribution, "marketing"]),
+      sign_up_survey: Map.get(registration_claims, :sign_up_survey)
+    }
 
-        handle_registration_result(
-          socket,
-          register_account(registration, user_agent, real_ip),
-          Map.get(registration_claims, :website_attribution)
-        )
+    website_attribution = Map.get(registration_claims, :website_attribution)
+    register_new_owner(registration, website_attribution, user_agent, real_ip)
+  end
+
+  @doc """
+  Creates the account for an identity provider sign-up, unless the email already owns one.
+
+  The email always comes from the verified `identity`, never from `attrs`.
+  """
+  @spec complete_identity_sign_up(map(), map(), map() | nil, String.t() | nil, :inet.ip_address()) ::
+          {:ok, map()}
+          | {:error, {:account_exists, [Portal.Account.t()]}}
+          | {:error, Ecto.Changeset.t()}
+          | {:error, String.t()}
+  def complete_identity_sign_up(identity, attrs, website_attribution, user_agent, real_ip) do
+    case identity_registration_changeset(identity, attrs) do
+      %{valid?: true} = changeset ->
+        registration = Ecto.Changeset.apply_changes(changeset)
+
+        %{
+          email: registration.email,
+          account: %{name: registration.account.name},
+          actor: %{name: registration.actor.name},
+          identity: identity,
+          marketing_attribution: get_in(website_attribution || %{}, ["marketing"]),
+          sign_up_survey: survey_attrs(registration.sign_up_survey)
+        }
+        |> register_new_owner(website_attribution, user_agent, real_ip)
+
+      changeset ->
+        {:error, changeset}
     end
   end
 
-  defp handle_registration_result(
-         socket,
-         {:ok, %{account: account, provider: provider, actor: actor} = result},
-         website_attribution
+  defp identity_registration_changeset(identity, attrs) do
+    attrs
+    |> Map.put("email", identity.email)
+    |> registration_changeset()
+    |> Map.put(:action, :insert)
+  end
+
+  # Without the lock, two requests could both pass the existence check and create two accounts.
+  defp register_new_owner(registration, website_attribution, user_agent, real_ip) do
+    Database.with_owner_email_lock(registration.email, fn ->
+      register_account_unless_exists(registration, user_agent, real_ip)
+    end)
+    |> case do
+      {:ok, result} ->
+        registration_completed(result, website_attribution, registration.sign_up_survey)
+        {:ok, result}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp register_account_unless_exists(registration, user_agent, real_ip) do
+    case Database.find_accounts_by_owner_email(registration.email) do
+      [] ->
+        case register_account(registration, user_agent, real_ip) do
+          {:ok, result} -> {:ok, result}
+          error -> {:error, registration_error_message(error)}
+        end
+
+      accounts ->
+        {:error, {:account_exists, accounts}}
+    end
+  end
+
+  defp registration_completed(
+         %{account: account, actor: actor},
+         website_attribution,
+         sign_up_survey
        ) do
     Portal.Analytics.PostHog.identify_actor(actor, account, website_attribution)
     Portal.Analytics.registration_completed(account, actor)
     Portal.Workers.SignUpFollowUp.schedule(account, actor)
-
-    assign(socket,
-      step: :account_created,
-      account: account,
-      provider: provider,
-      google_provider: result.google_provider,
-      actor: actor
-    )
+    send_sign_up_survey(account, actor, sign_up_survey)
   end
 
-  defp handle_registration_result(socket, {:error, :stripe_provision}, _website_attribution) do
-    sign_up_error(socket, "We encountered a temporary error. Please try again.")
-  end
+  defp registration_error_message({:error, :stripe_provision}),
+    do: "We encountered a temporary error. Please try again."
 
-  defp handle_registration_result(socket, {:error, _, _, _}, _website_attribution) do
-    sign_up_error(socket, "We encountered an error creating your account. Please try again.")
+  defp registration_error_message({:error, _, _, _}),
+    do: "We encountered an error creating your account. Please try again."
+
+  defp send_sign_up_survey(_account, _actor, nil), do: :ok
+
+  defp send_sign_up_survey(account, actor, sign_up_survey) do
+    if Portal.Mailer.InternalEmail.enabled?() do
+      account
+      |> Portal.Mailer.InternalEmail.sign_up_survey_email(actor, sign_up_survey)
+      |> Portal.Mailer.enqueue()
+      |> case do
+        {:ok, _result} ->
+          :ok
+
+        {:error, reason} ->
+          Logger.error("Failed to enqueue sign-up questionnaire",
+            account_id: account.id,
+            reason: inspect(reason)
+          )
+      end
+    end
   end
 
   defp sign_up_error(socket, message) do
@@ -1319,8 +1520,7 @@ defmodule PortalWeb.SignUp do
 
     %Portal.Site{
       account_id: account.id,
-      managed_by: :account,
-      gateway_tokens: []
+      managed_by: :account
     }
     |> cast(attrs, [:name])
     |> validate_required([:name])
@@ -1332,8 +1532,7 @@ defmodule PortalWeb.SignUp do
 
     %Portal.Site{
       account_id: account.id,
-      managed_by: :system,
-      gateway_tokens: []
+      managed_by: :system
     }
     |> cast(%{name: "Internet", managed_by: :system}, [:name, :managed_by])
     |> validate_required([:name, :managed_by])
@@ -1386,6 +1585,52 @@ defmodule PortalWeb.SignUp do
     |> validate_required([:group_id, :resource_id])
     |> Portal.Policy.changeset()
   end
+  @doc """
+  Creates the account for an email verified by a sign-up link, once the email's mail
+  servers pass `PortalWeb.SignUpReview`. Returns `:pending_review` when the sign-up is held
+  for an approver instead.
+
+  The email always comes from the verified `identity`, never from `attrs`.
+  """
+  @spec complete_verified_email_sign_up(map(), map(), String.t() | nil, :inet.ip_address()) ::
+          {:ok, map()}
+          | :pending_review
+          | {:error, {:account_exists, [Portal.Account.t()]}}
+          | {:error, Ecto.Changeset.t()}
+          | {:error, String.t()}
+  def complete_verified_email_sign_up(%{provider: "email"} = identity, attrs, user_agent, real_ip) do
+    case identity_registration_changeset(identity, attrs) do
+      %{valid?: true} = changeset ->
+        registration_claims = review_registration(identity, Ecto.Changeset.apply_changes(changeset))
+
+        with :ok <- PortalWeb.SignUpReview.check(registration_claims, user_agent, real_ip) do
+          complete_email_sign_up(registration_claims, user_agent, real_ip)
+        end
+
+      changeset ->
+        {:error, changeset}
+    end
+  end
+
+  @doc """
+  The registration an email sign-up is created from, and that `PortalWeb.SignUpReview`
+  encrypts when the sign-up is held for review.
+
+  The private ops dashboard (firezone/portal-ops) decrypts held sign-ups, reads `email`,
+  `company_name` and `actor_name`, and approves them by passing this map to
+  `complete_email_sign_up/3`. Changing its keys breaks reviews that are already held and
+  the ops dashboard.
+  """
+  @spec review_registration(map(), Registration.t()) :: map()
+  def review_registration(%{provider: "email", email: email} = identity, %Registration{} = registration) do
+    %{
+      email: email,
+      company_name: registration.account.name,
+      actor_name: registration.actor.name,
+      sign_up_survey: survey_attrs(registration.sign_up_survey),
+      website_attribution: identity.website_attribution
+    }
+  end
 
   # ── Database ─────────────────────────────────────────────────────────────────
 
@@ -1398,33 +1643,19 @@ defmodule PortalWeb.SignUp do
       AuthProvider,
       EmailOTP,
       ExternalIdentity,
+      GitHub,
       Google,
       Safe,
       X509
     }
 
-    @spec find_account_by_owner_email(String.t()) :: Portal.Account.t() | nil
-    def find_account_by_owner_email(email) do
-      from(a in Portal.Account,
-        where:
-          fragment("?->'stripe'->>'billing_email' = ?", a.metadata, ^email) and
-            fragment(
-              "(?->'stripe'->>'product_name' IS NULL OR ?->'stripe'->>'product_name' = 'Starter')",
-              a.metadata,
-              a.metadata
-            ),
-        order_by: [desc: a.inserted_at],
-        limit: 1
-      )
-      |> Safe.unscoped()
-      |> Safe.one()
-    end
-
     @spec find_accounts_by_owner_email(String.t()) :: [Portal.Account.t()]
     def find_accounts_by_owner_email(email) do
+      email = normalize_owner_email(email)
+
       from(a in Portal.Account,
         where:
-          fragment("?->'stripe'->>'billing_email' = ?", a.metadata, ^email) and
+          fragment("lower(?->'stripe'->>'billing_email') = ?", a.metadata, ^email) and
             fragment(
               "(?->'stripe'->>'product_name' IS NULL OR ?->'stripe'->>'product_name' = 'Starter')",
               a.metadata,
@@ -1435,6 +1666,36 @@ defmodule PortalWeb.SignUp do
       |> Safe.unscoped()
       |> Safe.all()
     end
+
+    @doc """
+    Runs `fun` in a transaction holding an advisory lock on the owner email, so concurrent
+    sign-ups for the same email run one at a time and later ones see the account.
+    """
+    @spec with_owner_email_lock(String.t(), (-> {:ok, any()} | {:error, any()})) ::
+            {:ok, any()} | {:error, any()}
+    def with_owner_email_lock(email, fun) do
+      Safe.transact(
+        fn ->
+          {:ok, _} =
+            Safe.unscoped()
+            |> Safe.query("SELECT pg_advisory_xact_lock($1)", [owner_email_lock_key(email)])
+
+          fun.()
+        end,
+        # Account creation provisions Stripe while the lock is held.
+        timeout: :timer.minutes(1)
+      )
+    end
+
+    defp owner_email_lock_key(email) do
+      <<key::signed-64, _::binary>> =
+        :crypto.hash(:sha256, "sign_up_owner_email:" <> normalize_owner_email(email))
+
+      key
+    end
+
+    # Billing emails are stored as typed, so lookups compare them case-insensitively.
+    defp normalize_owner_email(email), do: email |> String.trim() |> String.downcase()
 
     @spec slug_exists?(String.t()) :: boolean()
     def slug_exists?(slug) do
@@ -1464,8 +1725,7 @@ defmodule PortalWeb.SignUp do
           name: registration.account.name,
           metadata: %{
             stripe: stripe_metadata,
-            marketing_attribution: registration[:marketing_attribution],
-            sign_up_survey: registration[:sign_up_survey]
+            marketing_attribution: registration[:marketing_attribution]
           }
         }
 
@@ -1481,8 +1741,8 @@ defmodule PortalWeb.SignUp do
       |> Ecto.Multi.run(:x509_provider, fn _repo, %{account: account} ->
         create_x509_provider(account)
       end)
-      |> Ecto.Multi.run(:google_provider, fn _repo, %{account: account} ->
-        create_google_provider(account, registration[:identity])
+      |> Ecto.Multi.run(:idp_provider, fn _repo, %{account: account} ->
+        create_idp_provider(account, registration[:identity])
       end)
       |> Ecto.Multi.run(:actor, fn _repo, %{account: account} ->
         create_admin(account, registration.email, registration.actor.name)
@@ -1554,12 +1814,24 @@ defmodule PortalWeb.SignUp do
       })
     end
 
-    @spec create_google_provider(Portal.Account.t(), map() | nil) ::
+    # The provider the admin signed up with becomes the default, so Firezone
+    # Clients go straight to it.
+    @spec create_idp_provider(Portal.Account.t(), map() | nil) ::
             {:ok, map() | nil} | {:error, Ecto.Changeset.t()}
-    def create_google_provider(_account, nil), do: {:ok, nil}
+    def create_idp_provider(_account, nil), do: {:ok, nil}
 
-    def create_google_provider(account, identity) do
+    def create_idp_provider(account, %{provider: "google"} = identity) do
       create_provider(account, :google, Google.AuthProvider, %{
+        issuer: identity.issuer,
+        workspace_domains:
+          if(identity.workspace_domain, do: [String.downcase(identity.workspace_domain)]),
+        is_verified: true,
+        is_default: true
+      })
+    end
+
+    def create_idp_provider(account, %{provider: "github"} = identity) do
+      create_provider(account, :github, GitHub.AuthProvider, %{
         issuer: identity.issuer,
         is_verified: true,
         is_default: true
@@ -1630,6 +1902,7 @@ defmodule PortalWeb.SignUp do
       }
 
       cast(%Portal.Actor{}, attrs, ~w[account_id email name type allow_email_otp_sign_in]a)
+      |> put_embed(:preferences, %Portal.Actor.Preferences{getting_started: :pending})
       |> Portal.Actor.changeset()
       |> Safe.unscoped()
       |> Safe.insert()

@@ -6,7 +6,13 @@ defmodule PortalAPI.Schemas.Actor do
     alias OpenApiSpex.Schema
 
     @derive {PortalAPI.JSON.Encoder,
-             for: Portal.Actor, internal: [:account_id, :identity_count, :preferences]}
+             for: Portal.Actor, internal: [
+               :account_id,
+               :avatar_etag,
+               :avatar_identity_id,
+               :identity_issuers,
+               :preferences
+             ]}
     OpenApiSpex.schema(%{
       title: "Actor",
       description: "Actor",
@@ -51,7 +57,10 @@ defmodule PortalAPI.Schemas.Actor do
           example: "2024-01-15T10:30:00Z",
           type: :string,
           format: :"date-time",
-          description: "Last time the actor was seen",
+          description:
+            "Latest time the Actor was active: a Client of theirs connected, they signed " <>
+              "in to the admin portal, or one of their API or OAuth tokens was used. Null " <>
+              "when none of these was recorded, and always null in a delete response.",
           nullable: true
         },
         created_by_directory_id: %Schema{
@@ -59,6 +68,17 @@ defmodule PortalAPI.Schemas.Actor do
           type: :string,
           format: :uuid,
           description: "Directory ID that created this actor",
+          nullable: true
+        },
+        disabled_by_directory_id: %Schema{
+          example: nil,
+          type: :string,
+          format: :uuid,
+          description:
+            "Directory ID that disabled this actor because its user is inactive at the identity provider. " <>
+              "The directory re-enables the actor when the user is active again. " <>
+              "Null when the actor is enabled or was disabled by an admin.",
+          readOnly: true,
           nullable: true
         },
         inserted_at: %Schema{
@@ -77,6 +97,7 @@ defmodule PortalAPI.Schemas.Actor do
       required: [
         :allow_email_otp_sign_in,
         :created_by_directory_id,
+        :disabled_by_directory_id,
         :email,
         :id,
         :inserted_at,
@@ -107,10 +128,10 @@ defmodule PortalAPI.Schemas.Actor do
               description: "Actor Name"
             },
             type: %Schema{
-              example: "account_admin_user",
+              example: "account_user",
               type: :string,
-              description: "Actor Type",
-              enum: ["account_user", "account_admin_user", "service_account"]
+              description: "Actor Type. Admins can only be created in the portal.",
+              enum: ["account_user", "service_account"]
             },
             email: %Schema{
               example: "joe.user@example.com",
@@ -152,10 +173,10 @@ defmodule PortalAPI.Schemas.Actor do
               description: "Actor Name"
             },
             type: %Schema{
-              example: "account_admin_user",
+              example: "account_user",
               type: :string,
-              description: "Actor Type",
-              enum: ["account_user", "account_admin_user", "service_account"]
+              description: "Actor Type. Users can only be promoted to admin in the portal.",
+              enum: ["account_user", "service_account"]
             },
             email: %Schema{
               example: "joe.user@example.com",

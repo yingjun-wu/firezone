@@ -342,6 +342,16 @@ defmodule Portal.Safe do
   end
 
   @doc """
+  A stream over a raw SQL statement, for `COPY ... TO STDOUT` (enumerate it)
+  and `COPY ... FROM STDIN` (collect into it). Must run inside `transact/2`.
+  """
+  @spec sql_stream(Unscoped.t(), String.t(), list()) :: Enum.t()
+  # sobelow_skip ["SQL.Stream"]
+  def sql_stream(%Unscoped{repo: repo}, sql, params) when is_binary(sql) and is_list(params) do
+    Ecto.Adapters.SQL.stream(repo, sql, params)
+  end
+
+  @doc """
   Runs a function inside a database transaction without subject scoping.
 
   The function must return `{:ok, value}` or `{:error, reason}`; an error
@@ -410,7 +420,7 @@ defmodule Portal.Safe do
 
   @spec insert_all(
           Unscoped.t(),
-          atom() | Ecto.Schema.t(),
+          atom() | Ecto.Schema.t() | String.t(),
           [map() | Keyword.t()] | Ecto.Query.t(),
           Keyword.t()
         ) ::
@@ -426,9 +436,14 @@ defmodule Portal.Safe do
   end
 
   # Mutation operations
-  @spec insert(Scoped.t()) ::
+  @spec insert(Scoped.t() | Unscoped.t()) ::
           {:ok, Ecto.Schema.t()} | {:error, Ecto.Changeset.t() | :unauthorized}
-  def insert(%Scoped{subject: subject, queryable: %Ecto.Changeset{} = changeset}) do
+  def insert(%Scoped{} = scoped), do: insert(scoped, [])
+  def insert(%Unscoped{} = unscoped), do: insert(unscoped, [])
+
+  @spec insert(Scoped.t() | Unscoped.t() | Portal.Repo, Keyword.t() | Ecto.Changeset.t()) ::
+          {:ok, Ecto.Schema.t()} | {:error, Ecto.Changeset.t() | :unauthorized}
+  def insert(%Scoped{subject: subject, queryable: %Ecto.Changeset{} = changeset}, opts) do
     changeset = %{changeset | action: :insert}
     schema = get_schema_module(changeset.data)
 
@@ -439,12 +454,12 @@ defmodule Portal.Safe do
         changeset
         |> put_change(:account_id, subject.account.id)
         |> apply_schema_changeset(schema)
-        |> Repo.insert()
+        |> Repo.insert(opts)
       end)
     end
   end
 
-  def insert(%Scoped{subject: subject, queryable: struct}) when is_struct(struct) do
+  def insert(%Scoped{subject: subject, queryable: struct}, opts) when is_struct(struct) do
     schema = get_schema_module(struct)
 
     with :ok <- permit(:insert, schema, subject) do
@@ -452,28 +467,29 @@ defmodule Portal.Safe do
         emit_subject_message(subject)
 
         %{struct | account_id: subject.account.id}
-        |> Repo.insert()
+        |> Repo.insert(opts)
       end)
     end
   end
 
-  @spec insert(Unscoped.t()) :: {:ok, Ecto.Schema.t()} | {:error, Ecto.Changeset.t()}
-  def insert(%Unscoped{queryable: %Ecto.Changeset{} = changeset}) do
+  def insert(%Unscoped{queryable: %Ecto.Changeset{} = changeset}, opts) do
     schema = get_schema_module(changeset.data)
 
     changeset
     |> apply_schema_changeset(schema)
-    |> Repo.insert()
+    |> Repo.insert(opts)
   end
 
-  def insert(%Unscoped{queryable: struct}) when is_struct(struct) do
+  def insert(%Unscoped{queryable: struct}, opts) when is_struct(struct) do
     struct
-    |> Repo.insert()
+    |> Repo.insert(opts)
   end
+
+  def insert(repo, changeset_or_struct) when repo == Repo, do: insert(repo, changeset_or_struct, [])
 
   @spec insert(Portal.Repo, Ecto.Schema.t() | Ecto.Changeset.t(), Keyword.t()) ::
           {:ok, Ecto.Schema.t()} | {:error, Ecto.Changeset.t()}
-  def insert(repo, changeset_or_struct, opts \\ []) when repo == Repo do
+  def insert(repo, changeset_or_struct, opts) when repo == Repo do
     case changeset_or_struct do
       %Ecto.Changeset{} = changeset ->
         schema = get_schema_module(changeset.data)
@@ -561,6 +577,11 @@ defmodule Portal.Safe do
 
   @spec delete(Scoped.t()) ::
           {:ok, Ecto.Schema.t()} | {:error, Ecto.Changeset.t() | :unauthorized | :not_found}
+  def delete(%Scoped{queryable: %Portal.Actor{type: :legacy_gateway}}), do: {:error, :unauthorized}
+
+  def delete(%Scoped{queryable: %Ecto.Changeset{data: %Portal.Actor{type: :legacy_gateway}}}),
+    do: {:error, :unauthorized}
+
   def delete(%Scoped{
         subject: %Subject{account: %{id: account_id}} = subject,
         queryable: %Ecto.Changeset{data: %{account_id: account_id}} = changeset
@@ -710,6 +731,11 @@ defmodule Portal.Safe do
     where(queryable, id: ^account_id)
   end
 
+  # The legacy Gateway actor belongs to the portal, not to the account's admins.
+  defp apply_account_filter(queryable, Portal.Actor, account_id) do
+    where(queryable, [a], a.account_id == ^account_id and a.type != :legacy_gateway)
+  end
+
   defp apply_account_filter(queryable, _schema, account_id) do
     # For all other schemas, filter by account_id
     where(queryable, account_id: ^account_id)
@@ -847,11 +873,26 @@ defmodule Portal.Safe do
     permit(action, schema, subject.actor.type)
   end
 
+  # Ahead of the wildcard grants below, so this type gets nothing it is not
+  # given here: a Gateway reads its Site and registers, updates and moves itself.
+  def permit(:read, Portal.Site, :legacy_gateway), do: :ok
+
+  def permit(action, Portal.Device, :legacy_gateway) when action in [:read, :insert, :update],
+    do: :ok
+
+  # A gateway connecting with another site's token moves there.
+  def permit(:update_all, Portal.SiteDevice, :legacy_gateway), do: :ok
+  def permit(:delete_all, Portal.PolicyAuthorization, :legacy_gateway), do: :ok
+
+  def permit(_action, _schema, :legacy_gateway), do: {:error, :unauthorized}
+
   # Account permissions
   def permit(_action, Portal.Account, :account_admin_user), do: :ok
   def permit(:read, Portal.Account, :api_client), do: :ok
   def permit(:read, Portal.Account, :account_user), do: :ok
   def permit(:read, Portal.Account, :service_account), do: :ok
+  # Slug rows only ever change through the Account changeset.
+  def permit(:read, Portal.AccountSlug, :account_admin_user), do: :ok
   # Admin-only permissions (both account_admin_user and api_client)
   def permit(_action, Portal.Actor, :account_admin_user), do: :ok
   def permit(_action, Portal.Actor, :api_client), do: :ok
@@ -860,8 +901,6 @@ defmodule Portal.Safe do
   def permit(:read, Portal.Group, :account_user), do: :ok
   def permit(_action, Portal.ExternalIdentity, :account_admin_user), do: :ok
   def permit(_action, Portal.ExternalIdentity, :api_client), do: :ok
-  def permit(_action, Portal.ClientToken, :account_admin_user), do: :ok
-  def permit(_action, Portal.ClientToken, :api_client), do: :ok
   def permit(_action, Portal.APIToken, :account_admin_user), do: :ok
 
   # OAuth grants and codes are created by a person going through the browser
@@ -869,6 +908,7 @@ defmodule Portal.Safe do
   def permit(_action, Portal.OAuthGrant, :account_admin_user), do: :ok
   def permit(_action, Portal.OAuthAuthorizationCode, :account_admin_user), do: :ok
   def permit(:read, Portal.OAuthToken, :account_admin_user), do: :ok
+  def permit(:delete_all, Portal.OAuthToken, :account_admin_user), do: :ok
   def permit(_action, Portal.Directory, :account_admin_user), do: :ok
   def permit(:read, Portal.Directory, :api_client), do: :ok
   def permit(_action, Portal.AuthProvider, :account_admin_user), do: :ok
@@ -877,6 +917,8 @@ defmodule Portal.Safe do
   def permit(:read, Portal.Entra.AuthProvider, :api_client), do: :ok
   def permit(_action, Portal.Google.AuthProvider, :account_admin_user), do: :ok
   def permit(:read, Portal.Google.AuthProvider, :api_client), do: :ok
+  def permit(_action, Portal.GitHub.AuthProvider, :account_admin_user), do: :ok
+  def permit(:read, Portal.GitHub.AuthProvider, :api_client), do: :ok
   def permit(_action, Portal.Okta.AuthProvider, :account_admin_user), do: :ok
   def permit(:read, Portal.Okta.AuthProvider, :api_client), do: :ok
   def permit(_action, Portal.OIDC.AuthProvider, :account_admin_user), do: :ok
@@ -890,27 +932,31 @@ defmodule Portal.Safe do
   def permit(_action, Portal.Entra.Directory, :account_admin_user), do: :ok
   def permit(:read, Portal.Entra.Directory, :api_client), do: :ok
   def permit(_action, Portal.PostureProvider, :account_admin_user), do: :ok
-  def permit(:read, Portal.PostureProvider, :api_client), do: :ok
+  def permit(action, Portal.PostureProvider, :api_client) when action in [:read, :update, :delete], do: :ok
   def permit(_action, Portal.Intune.PostureProvider, :account_admin_user), do: :ok
-  def permit(:read, Portal.Intune.PostureProvider, :api_client), do: :ok
+  def permit(action, Portal.Intune.PostureProvider, :api_client) when action in [:read, :update], do: :ok
   def permit(:read, Portal.Intune.Device, :account_admin_user), do: :ok
   def permit(:read, Portal.Intune.Device, :api_client), do: :ok
   def permit(_action, Portal.Iru.PostureProvider, :account_admin_user), do: :ok
-  def permit(:read, Portal.Iru.PostureProvider, :api_client), do: :ok
+  def permit(action, Portal.Iru.PostureProvider, :api_client) when action in [:read, :update], do: :ok
   def permit(:read, Portal.Iru.Device, :account_admin_user), do: :ok
   def permit(:read, Portal.Iru.Device, :api_client), do: :ok
   def permit(_action, Portal.Defender.PostureProvider, :account_admin_user), do: :ok
-  def permit(:read, Portal.Defender.PostureProvider, :api_client), do: :ok
+  def permit(action, Portal.Defender.PostureProvider, :api_client) when action in [:read, :update], do: :ok
   def permit(:read, Portal.Defender.Device, :account_admin_user), do: :ok
   def permit(:read, Portal.Defender.Device, :api_client), do: :ok
   def permit(_action, Portal.Santa.PostureProvider, :account_admin_user), do: :ok
-  def permit(:read, Portal.Santa.PostureProvider, :api_client), do: :ok
+  def permit(action, Portal.Santa.PostureProvider, :api_client) when action in [:read, :update], do: :ok
   def permit(:read, Portal.Santa.Device, :account_admin_user), do: :ok
   def permit(:read, Portal.Santa.Device, :api_client), do: :ok
   def permit(_action, Portal.SentinelOne.PostureProvider, :account_admin_user), do: :ok
-  def permit(:read, Portal.SentinelOne.PostureProvider, :api_client), do: :ok
+  def permit(action, Portal.SentinelOne.PostureProvider, :api_client) when action in [:read, :update], do: :ok
   def permit(:read, Portal.SentinelOne.Device, :account_admin_user), do: :ok
   def permit(:read, Portal.SentinelOne.Device, :api_client), do: :ok
+  def permit(_action, Portal.Sophos.PostureProvider, :account_admin_user), do: :ok
+  def permit(action, Portal.Sophos.PostureProvider, :api_client) when action in [:read, :update], do: :ok
+  def permit(:read, Portal.Sophos.Device, :account_admin_user), do: :ok
+  def permit(:read, Portal.Sophos.Device, :api_client), do: :ok
   def permit(_action, Portal.Google.Directory, :account_admin_user), do: :ok
   def permit(:read, Portal.Google.Directory, :api_client), do: :ok
   def permit(_action, Portal.Okta.Directory, :account_admin_user), do: :ok
@@ -928,6 +974,7 @@ defmodule Portal.Safe do
   def permit(:read, Portal.LogSinkCursor, :account_admin_user), do: :ok
 
   def permit(_action, Portal.PortalSession, :account_admin_user), do: :ok
+  def permit(:delete_all, Portal.PortalSession, :api_client), do: :ok
 
   # Oban.Job permissions - admin only
   def permit(:read, Oban.Job, :account_admin_user), do: :ok
@@ -935,12 +982,12 @@ defmodule Portal.Safe do
   # Device permissions (union of Client + Gateway); non-admin actors can
   # insert because clients create their own device row at first connect
   def permit(_action, Portal.Device, :account_admin_user), do: :ok
+  def permit(:read, Portal.DeviceActor, :account_admin_user), do: :ok
+  def permit(:read, Portal.DeviceActor, :api_client), do: :ok
   def permit(_action, Portal.Device, :api_client), do: :ok
   def permit(:read, Portal.Device, :account_user), do: :ok
-  def permit(:update, Portal.Device, :account_user), do: :ok
   def permit(:insert, Portal.Device, :account_user), do: :ok
   def permit(:read, Portal.Device, :service_account), do: :ok
-  def permit(:update, Portal.Device, :service_account), do: :ok
   def permit(:insert, Portal.Device, :service_account), do: :ok
 
   # PolicyAuthorization permissions - all actor types can read and create policy_authorizations
@@ -951,12 +998,13 @@ defmodule Portal.Safe do
 
   # Site permissions
   def permit(_action, Portal.Site, :account_admin_user), do: :ok
+  def permit(_action, Portal.SiteDevice, :account_admin_user), do: :ok
   def permit(_action, Portal.Site, :api_client), do: :ok
   def permit(:read, Portal.Site, _), do: :ok
 
-  # GatewayToken permissions
-  def permit(_action, Portal.GatewayToken, :account_admin_user), do: :ok
-  def permit(_action, Portal.GatewayToken, :api_client), do: :ok
+  # DeviceToken permissions
+  def permit(_action, Portal.DeviceToken, :account_admin_user), do: :ok
+  def permit(_action, Portal.DeviceToken, :api_client), do: :ok
 
   # Resource permissions
   def permit(_action, Portal.Resource, :account_admin_user), do: :ok
@@ -981,6 +1029,7 @@ defmodule Portal.Safe do
   def permit(_action, Portal.TrustAnchor, :account_admin_user), do: :ok
   def permit(:read, Portal.TrustAnchor, :api_client), do: :ok
   def permit(:read, Portal.TrustAnchorCertificate, _), do: :ok
+  def permit(:read, Portal.DeviceCertificateAuthority, :account_admin_user), do: :ok
 
   # Every attested connect checks the cached CRL for the anchor that issued its
   # certificate, so any actor type that can attest must be able to read it.

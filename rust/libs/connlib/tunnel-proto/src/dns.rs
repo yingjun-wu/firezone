@@ -34,12 +34,27 @@ pub(crate) fn device_slug_in(
     (!slug.is_empty() && !slug.contains('.')).then(|| slug.to_owned())
 }
 
+/// Whether `domain` is the device domain or a name under it.
+pub fn is_in_device_domain(domain: &dns_types::DomainName) -> bool {
+    is_in_device_domain_in(domain, &DEVICE_DOMAIN.parse().expect("valid device domain"))
+}
+
+pub(crate) fn is_in_device_domain_in(
+    domain: &dns_types::DomainName,
+    suffix: &dns_types::DomainName,
+) -> bool {
+    let name = domain.to_string().trim_end_matches('.').to_ascii_lowercase();
+    let suffix = suffix.to_string().trim_end_matches('.').to_ascii_lowercase();
+
+    name == suffix || name.ends_with(&format!(".{suffix}"))
+}
+
 use crate::dns::pattern::Candidate;
 use anyhow::Result;
 use dns_types::DoHUrl;
+use jiff::Timestamp;
 use logging::err_with_src;
 use std::net::SocketAddr;
-use std::time::Instant;
 
 pub const DNS_PORT: u16 = 53;
 
@@ -84,7 +99,7 @@ pub struct RecursiveResponse {
     pub transport: Transport,
 
     /// When we sent the query, used to measure the lookup duration on completion.
-    pub started_at: Instant,
+    pub started_at: Timestamp,
 
     /// Whether the query was recursed locally or through the tunnel.
     pub recursion: Recursion,

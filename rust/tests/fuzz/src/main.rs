@@ -3,17 +3,16 @@
 
 use std::{path::PathBuf, sync::LazyLock, time::Instant};
 
-use anyhow::Context as _;
+use anyhow::{Context as _, Result};
 use arbitrary::{Arbitrary, Unstructured};
 use clap::{Parser, ValueEnum};
 
 mod clock;
-mod seeded_rng;
 mod targets;
 
 static START_TIME: LazyLock<Instant> = LazyLock::new(clock::start_time);
 
-fn main() -> anyhow::Result<()> {
+fn main() -> Result<()> {
     let cli = Cli::parse();
     seeded_rng::reset(0);
     // Forked inputs inherit the same clock anchor, including its subsecond offset.
@@ -21,9 +20,11 @@ fn main() -> anyhow::Result<()> {
 
     let target: fn(&[u8]) = match cli.target {
         Target::IpPacket => |data| with_input(data, targets::ip_packet::test),
-        Target::RelayProto => |data| with_input(data, targets::relay_proto::test),
-        Target::TunnelProto => targets::tunnel_proto::test,
-        Target::X509Claims => |data| with_input(data, targets::x509_claims::test),
+        Target::Relay => |data| simulation::run_relay(data, *START_TIME),
+        Target::Tunnel => |data| simulation::run_tunnel(data, *START_TIME),
+        Target::ManagedCertificateClaims => {
+            |data| with_input(data, targets::managed_certificate_claims::test)
+        }
     };
     if cli.replay.is_empty() {
         cfg_select! {
@@ -55,6 +56,7 @@ fn main() -> anyhow::Result<()> {
         "Replayed {iterations} inputs in {elapsed:.6}s ({:.2} iterations/sec)",
         iterations as f64 / elapsed
     );
+    println!("Randomness fingerprint: {:016x}", seeded_rng::fingerprint());
 
     Ok(())
 }
@@ -90,12 +92,12 @@ struct Cli {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum Target {
     IpPacket,
-    RelayProto,
-    TunnelProto,
-    X509Claims,
+    Relay,
+    Tunnel,
+    ManagedCertificateClaims,
 }
 
-fn load_inputs(paths: Vec<PathBuf>) -> anyhow::Result<Vec<(PathBuf, Vec<u8>)>> {
+fn load_inputs(paths: Vec<PathBuf>) -> Result<Vec<(PathBuf, Vec<u8>)>> {
     let mut files = Vec::new();
     for path in paths {
         if path.is_dir() {
@@ -123,7 +125,7 @@ fn load_inputs(paths: Vec<PathBuf>) -> anyhow::Result<Vec<(PathBuf, Vec<u8>)>> {
 
             Ok((path, data))
         })
-        .collect::<anyhow::Result<Vec<_>>>()?;
+        .collect::<Result<Vec<_>>>()?;
 
     Ok(inputs)
 }
@@ -136,9 +138,9 @@ mod tests {
 
     #[test]
     fn target_without_replay_selects_fuzzing() {
-        let cli = Cli::try_parse_from(["fuzz", "tunnel-proto"]).unwrap();
+        let cli = Cli::try_parse_from(["fuzz", "tunnel"]).unwrap();
 
-        assert_eq!(cli.target, Target::TunnelProto);
+        assert_eq!(cli.target, Target::Tunnel);
         assert!(cli.replay.is_empty());
         assert_eq!(cli.repeat, 1);
     }

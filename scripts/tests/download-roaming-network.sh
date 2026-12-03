@@ -21,9 +21,9 @@ DOWNLOAD_PID=$!
 
 sleep 5 # Download a bit
 
-docker network disconnect firezone_client-1-internal firezone-client-1-1 # Disconnect the client
+docker network disconnect firezone_primary-client-internal firezone-primary-client-1 # Disconnect the client
 sleep 3
-docker network connect firezone_client-1-internal firezone-client-1-1 --ip 172.30.0.200 --ip6 172:30::200 # Reconnect client with a different IP
+docker network connect firezone_primary-client-internal firezone-primary-client-1 --ip 172.30.0.200 --ip6 172:30::200 # Reconnect client with a different IP
 
 # Add static route to internet subnet via router; they get removed when the network interface disappears
 client ip -4 route add 203.0.113.0/24 via 172.30.0.254
@@ -71,7 +71,7 @@ outers="$(get_flow_field "$flow" "outers")"
 num_tuples="$(echo "$outers" | grep -o '"dst_ip":' | wc -l || true)"
 assert_gteq "$num_tuples" 2
 
-# At least one tuple must come from the reconnected path, i.e. not from the
-# client's standard p2p port.
-non_standard_ports="$(echo "$outers" | grep -oP '"src_port":\K[0-9]+' | grep -cv '^52625$' || true)"
-assert_gteq "$non_standard_ports" 1
+# The NAT binding of the old path is still active after the roam, so the
+# reconnected path must come from a different source port.
+num_src_ports="$(echo "$outers" | grep -oP '"src_port":\K[0-9]+' | sort -u | wc -l || true)"
+assert_gteq "$num_src_ports" 2

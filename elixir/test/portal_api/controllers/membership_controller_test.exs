@@ -112,6 +112,44 @@ defmodule PortalAPI.MembershipControllerTest do
 
       assert MapSet.subset?(data_ids, membership_ids)
     end
+
+    test "returns each member's email", %{conn: conn, account: account, actor: api_actor} do
+      group = group_fixture(account: account)
+      member = actor_fixture(account: account, type: :account_user, email: "jane@example.com")
+      membership_fixture(account: account, group: group, actor: member)
+
+      conn =
+        conn
+        |> authorize_conn(api_actor)
+        |> put_req_header("content-type", "application/json")
+        |> get("/groups/#{group.id}/memberships")
+
+      assert %{"data" => [%{"id" => id, "email" => "jane@example.com"}]} =
+               json_response(conn, 200)
+
+      assert id == member.id
+    end
+
+    test "lists every user and admin for the built-in Everyone group", %{
+      conn: conn,
+      account: account,
+      actor: api_actor
+    } do
+      group = managed_group_fixture(account: account, name: "Everyone")
+      user = actor_fixture(account: account, type: :account_user)
+      admin = actor_fixture(account: account, type: :account_admin_user)
+      actor_fixture(account: account, type: :service_account)
+
+      conn =
+        conn
+        |> authorize_conn(api_actor)
+        |> put_req_header("content-type", "application/json")
+        |> get("/groups/#{group.id}/memberships")
+
+      data_ids = Enum.map(json_response(conn, 200)["data"], & &1["id"])
+
+      assert equal_ids?(data_ids, [user.id, admin.id])
+    end
   end
 
   describe "update_patch/2" do
@@ -843,6 +881,31 @@ defmodule PortalAPI.MembershipControllerTest do
 
       assert Repo.aggregate(from(m in Portal.Membership, where: m.group_id == ^group.id), :count) ==
                1
+    end
+  end
+
+  describe "legacy Gateway actor" do
+    test "cannot be added to a group", %{conn: conn, account: account, actor: api_actor} do
+      group = group_fixture(account: account)
+      legacy = legacy_gateway_actor_fixture(account: account)
+
+      for {request, memberships} <- [
+            {&patch/3, %{"add" => [legacy.id]}},
+            {&put/3, [%{"actor_id" => legacy.id}]}
+          ] do
+        conn =
+          conn
+          |> authorize_conn(api_actor)
+          |> put_req_header("content-type", "application/json")
+          |> request.("/groups/#{group.id}/memberships", memberships: memberships)
+
+        message = "#{legacy.id} is not an Actor in this account"
+
+        assert %{"validation_errors" => %{"memberships" => [^message]}} =
+                 json_response(conn, 422)
+      end
+
+      refute Repo.exists?(from(m in Portal.Membership, where: m.actor_id == ^legacy.id))
     end
   end
 end

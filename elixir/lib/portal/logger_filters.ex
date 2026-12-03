@@ -32,6 +32,18 @@ defmodule Portal.LoggerFilters do
     end
   end
 
+  # A client sent a TLS handshake to the plain HTTP port, e.g. a scanner or a misconfigured proxy.
+  def relevel_expected_client_errors(
+        %{
+          level: :warning,
+          meta: %{mfa: {Bandit.InitialHandler, :handle_connection, 2}},
+          msg: {:string, "Connection that looks like TLS received on a clear channel"}
+        } = event,
+        _extra
+      ) do
+    %{event | level: :info}
+  end
+
   def relevel_expected_client_errors(_event, _extra), do: :ignore
 
   defp expected_client_error?(%{
@@ -69,6 +81,10 @@ defmodule Portal.LoggerFilters do
   defp expected_reason?(%Bandit.HTTPError{plug_status: status}), do: client_error_status?(status)
 
   defp expected_reason?(%Bandit.TransportError{error: error}), do: error in @client_socket_errors
+
+  # The client sent a malformed HTTP/2 request, e.g. a header value with invalid characters.
+  defp expected_reason?(%Bandit.HTTP2.Errors.StreamError{error_code: error_code}),
+    do: Bandit.HTTP2.Errors.to_reason(error_code) == :protocol_error
 
   defp expected_reason?(reason), do: reason in @client_socket_errors
 

@@ -19,6 +19,7 @@ defmodule Portal.Repo.Seeds do
     Defender,
     ExternalIdentity,
     Device,
+    DeviceActor,
     FlowLog,
     PolicyAuthorization,
     Google,
@@ -34,8 +35,8 @@ defmodule Portal.Repo.Seeds do
     Santa,
     SentinelOne,
     SessionLog,
+    Sophos,
     Site,
-    ClientToken,
     Userpass,
     X509
   }
@@ -81,7 +82,7 @@ defmodule Portal.Repo.Seeds do
   end
 
   defp entra_tenant_id do
-    System.get_env("ENTRA_TENANT_ID", "dummy")
+    System.get_env("ENTRA_TENANT_ID", "00000000-0000-4000-8000-000000000001")
   end
 
   # Helper function to create auth providers with the new structure
@@ -169,22 +170,39 @@ defmodule Portal.Repo.Seeds do
       for d <- 1..@load_devices_per_actor do
         n = index * @load_devices_per_actor + d
 
-        %{
-          account_id: account.id,
-          actor_id: actor.id,
-          type: :client,
-          name: "Load device #{n}",
-          firezone_id: "load-device-#{n}",
-          slug: "load-device-#{n}",
-          ipv4: {100, 80 + div(n, 65_536), rem(div(n, 256), 256), rem(n, 256)},
-          ipv6: {0xFD00, 0x2021, 0x1111, 0, 0, 0, 0x18 + div(n, 65_536), rem(n, 65_536)},
-          inserted_at: now,
-          updated_at: now
-        }
+        {actor.id,
+         %{
+           id: Ecto.UUID.generate(),
+           account_id: account.id,
+           type: :client,
+           name: "Load device #{n}",
+           firezone_id: "load-device-#{n}",
+           slug: "load-device-#{n}",
+           ipv4: {100, 80 + div(n, 65_536), rem(div(n, 256), 256), rem(n, 256)},
+           ipv6: {0xFD00, 0x2021, 0x1111, 0, 0, 0, 0x18 + div(n, 65_536), rem(n, 65_536)},
+           inserted_at: now,
+           updated_at: now
+         }}
       end
     end)
     |> Enum.chunk_every(5_000)
-    |> Enum.each(&Repo.insert_all(Device, &1))
+    |> Enum.each(fn devices ->
+      Repo.insert_all(Device, Enum.map(devices, &elem(&1, 1)), timeout: :infinity)
+
+      Repo.insert_all(
+        DeviceActor,
+        Enum.map(devices, fn {actor_id, device} ->
+          %{
+            account_id: account.id,
+            device_id: device.id,
+            actor_id: actor_id,
+            first_seen_at: now,
+            last_seen_at: now
+          }
+        end),
+        timeout: :infinity
+      )
+    end)
 
     {:ok, all_devices} =
       create_resource(
@@ -223,6 +241,8 @@ defmodule Portal.Repo.Seeds do
     IO.puts("  #{all_devices.name} - Device Pool - policy: Everyone")
     IO.puts("  #{group_devices.name} - Device Pool - policy: Everyone")
     IO.puts("")
+
+    [all_devices, group_devices]
   end
 
   # Helper function to create gateway directly without context module
@@ -256,7 +276,6 @@ defmodule Portal.Repo.Seeds do
       )
       |> Ecto.Changeset.put_change(:type, :gateway)
       |> Ecto.Changeset.put_change(:account_id, site.account_id)
-      |> Ecto.Changeset.put_change(:site_id, site_id)
       |> Portal.Devices.put_free_slug(site.account_id, nil)
       |> Device.changeset()
       |> Safe.unscoped()
@@ -269,10 +288,15 @@ defmodule Portal.Repo.Seeds do
           raise Ecto.InvalidChangesetError, action: :insert, changeset: changeset
       end
 
+    {:ok, _site_device} =
+      %Portal.SiteDevice{account_id: site.account_id, site_id: site_id, device_id: gateway.id}
+      |> Safe.unscoped()
+      |> Safe.insert()
+
     # Find the latest gateway token for the site
     gateway_token =
       Repo.one!(
-        from(t in Portal.GatewayToken,
+        from(t in Portal.DeviceToken,
           where: t.site_id == ^site_id and t.account_id == ^site.account_id,
           order_by: [desc: t.inserted_at],
           limit: 1
@@ -293,7 +317,7 @@ defmodule Portal.Repo.Seeds do
         last_seen_remote_ip_location_lon: location_lon,
         last_seen_version: version,
         last_seen_at: DateTime.utc_now(),
-        gateway_token_id: gateway_token.id
+        token_id: gateway_token.id
       )
       |> Repo.update!()
 
@@ -301,7 +325,7 @@ defmodule Portal.Repo.Seeds do
   end
 
   # Helper function to create client directly without context module
-  defp create_client(attrs, subject, client_token_id, user_agent) do
+  defp create_client(attrs, subject, token_id, user_agent) do
     # Extract version from user agent (e.g., "macOS/14.6 apple-client/1.4.1" -> "1.4.1")
     version =
       user_agent |> String.split("/") |> List.last() |> String.split(" ") |> List.first()
@@ -327,7 +351,6 @@ defmodule Portal.Repo.Seeds do
       )
       |> Ecto.Changeset.put_change(:type, :client)
       |> Ecto.Changeset.put_change(:account_id, subject.account.id)
-      |> Ecto.Changeset.put_change(:actor_id, subject.actor.id)
       |> Portal.Devices.put_free_slug(subject.account.id, Portal.Devices.owner_name(subject.actor))
       |> Device.changeset()
       |> Safe.unscoped()
@@ -354,11 +377,23 @@ defmodule Portal.Repo.Seeds do
         last_seen_remote_ip_location_lon: location_lon,
         last_seen_version: version,
         last_seen_at: DateTime.utc_now(),
-        client_token_id: client_token_id
+        token_id: token_id
       )
       |> Repo.update!()
 
+    insert_device_actor(client, subject.actor.id, client.last_seen_at)
+
     {:ok, client}
+  end
+
+  defp insert_device_actor(device, actor_id, seen_at) do
+    Repo.insert!(%DeviceActor{
+      account_id: device.account_id,
+      device_id: device.id,
+      actor_id: actor_id,
+      first_seen_at: seen_at,
+      last_seen_at: seen_at
+    })
   end
 
   defp create_seed_policy_authorization(
@@ -690,7 +725,7 @@ defmodule Portal.Repo.Seeds do
        resource_row(name: "Old staging DB", address: "10.0.0.55"), nil},
       {60 * 5, admin_subj, "policies", :update, policy_b, policy_b_updated},
       {60 * 6, admin_subj, "sites", :insert, nil, site_row(name: "us-east-2")},
-      {60 * 8, admin_subj, "gateway_tokens", :insert, nil,
+      {60 * 8, admin_subj, "device_tokens", :insert, nil,
        gateway_token_row(name: "us-east-2 provisioning")},
       {60 * 12, admin_subj, "api_tokens", :insert, nil,
        api_token_row(name: "terraform-ci")},
@@ -1130,6 +1165,16 @@ defmodule Portal.Repo.Seeds do
         }
       )
 
+    sophos =
+      create_posture_provider(account, :sophos, "Sophos Central", Sophos.PostureProvider, %{
+        client_id: "3f4b1c6e-5a2d-4e8f-9b7a-1c2d3e4f5a6b",
+        client_secret: "sophos_dev_client_secret",
+        tenant_id: "57ca9a6b-885f-4e36-95ec-290548c26059",
+        data_region_url: "https://api-us03.central.sophos.com",
+        is_verified: true,
+        synced_at: DateTime.add(now, -6, :minute)
+      })
+
     # The identifiers the seeded certificates attest. Each is also written into
     # the provider row that should match on it, so the Posture tab of a seeded
     # Client demonstrates one rung of the matching ladder. The Surface also
@@ -1188,7 +1233,7 @@ defmodule Portal.Repo.Seeds do
     seed_sentinelone_devices(account, sentinelone, now, admin, rendering)
 
     IO.puts("Device posture providers created")
-    IO.puts("  Contoso Intune, Iru Apple Fleet, Defender for Endpoint, Santa Workshop, SentinelOne Production")
+    IO.puts("  Contoso Intune, Iru Apple Fleet, Defender for Endpoint, Santa Workshop, SentinelOne Production, Sophos Central")
     IO.puts("  #{admin.name}: attested, matched by MDM device id")
     IO.puts("  #{surface.name}: attested, matched by MDM device id and linked into Defender")
     IO.puts("  #{iphone.name}: attested with a revoked certificate")
@@ -1197,7 +1242,7 @@ defmodule Portal.Repo.Seeds do
     IO.puts("  #{macbook_air.name}: attested a device id only, serial comes from Iru")
     IO.puts("")
 
-    %{intune: intune, iru: iru, defender: defender, santa: santa, sentinelone: sentinelone}
+    %{intune: intune, iru: iru, defender: defender, santa: santa, sentinelone: sentinelone, sophos: sophos}
   end
 
   # A disabled provider's rows count as absent, so seeded providers stay
@@ -1878,6 +1923,7 @@ defmodule Portal.Repo.Seeds do
       defender: insert_fleet_rows(Defender.Device, members, &fleet_defender_row(&1, account, providers.defender, now)),
       santa: insert_fleet_rows(Santa.Device, members, &fleet_santa_row(&1, account, providers.santa, now)),
       sentinelone: insert_fleet_rows(SentinelOne.Device, members, &fleet_sentinelone_row(&1, account, providers.sentinelone, now)),
+      sophos: insert_fleet_rows(Sophos.Device, members, &fleet_sophos_row(&1, account, providers.sophos, now)),
       clients: members |> Enum.map(&fleet_client(&1, account, now)) |> Enum.count(& &1)
     }
   end
@@ -1955,6 +2001,7 @@ defmodule Portal.Repo.Seeds do
       defender?: fleet_in_defender?(profile, mdm),
       santa?: profile == :mac_laptop and chance(60),
       sentinelone?: fleet_in_sentinelone?(profile),
+      sophos?: fleet_in_sophos?(profile),
       client: fleet_client_kind(profile, mdm),
       last_active_at: DateTime.add(now, -minutes_ago, :minute),
       enrolled_at: DateTime.add(now, -(20 + :rand.uniform(700)), :day),
@@ -1974,6 +2021,12 @@ defmodule Portal.Repo.Seeds do
   defp fleet_in_sentinelone?(:linux_server), do: chance(90)
   defp fleet_in_sentinelone?(:windows_server), do: chance(90)
   defp fleet_in_sentinelone?(_profile), do: false
+
+  defp fleet_in_sophos?(:windows_laptop), do: chance(25)
+  defp fleet_in_sophos?(:mac_laptop), do: chance(25)
+  defp fleet_in_sophos?(:linux_server), do: chance(30)
+  defp fleet_in_sophos?(:windows_server), do: chance(30)
+  defp fleet_in_sophos?(_profile), do: false
 
   defp fleet_client_kind(profile, _mdm) when profile in [:linux_server, :windows_server], do: :none
 
@@ -2397,6 +2450,74 @@ defmodule Portal.Repo.Seeds do
 
   defp fleet_sentinelone_row(_member, _account, _provider, _now), do: []
 
+  # Linux endpoints often report no hardware serial to Sophos.
+  defp fleet_sophos_row(%{sophos?: true} = member, account, provider, now) do
+    {platform, os_name} = fleet_sophos_os(member)
+    [major, minor, build] =
+      (String.split(member.os_version, ".") ++ ["0", "0", "0"])
+      |> Enum.take(3)
+      |> Enum.map(fn part -> part |> Integer.parse() |> elem(0) end)
+
+    threats = weighted([{"good", 96}, {"suspicious", 2}, {"bad", 2}])
+    services = weighted([{"good", 92}, {"bad", 8}])
+
+    overall =
+      cond do
+        "bad" in [threats, services] -> "bad"
+        threats == "suspicious" -> "suspicious"
+        true -> "good"
+      end
+
+    [
+      %{
+        account_id: account.id,
+        posture_provider_id: provider.id,
+        sophos_id: Ecto.UUID.generate(),
+        type: if(member.server?, do: "server", else: "computer"),
+        sophos_tenant_id: provider.tenant_id,
+        hostname: member.hostname,
+        health_overall: overall,
+        health_threats_status: threats,
+        health_services_status: services,
+        health_service_details: [%{"name" => "Sophos MCS Client", "status" => if(services == "good", do: "running", else: "stopped")}],
+        os_is_server: member.server?,
+        os_platform: platform,
+        os_name: os_name,
+        os_major_version: major,
+        os_minor_version: minor,
+        os_build: build,
+        ipv4_addresses: ["10.50.#{rem(member.index, 250)}.#{30 + rem(member.index * 3, 200)}"],
+        mac_addresses: [posture_mac(9_000 + member.index)],
+        group_id: if(member.server?, do: "7b1e7c5a-2f0a-4a39-9d4e-2a8f8c1e0b01", else: "7b1e7c5a-2f0a-4a39-9d4e-2a8f8c1e0b02"),
+        group_name: if(member.server?, do: "Servers", else: member.person.department),
+        associated_person_name: if(member.server?, do: nil, else: member.person.display_name),
+        associated_person_via_login: if(member.server?, do: nil, else: member.person.login),
+        tamper_protection_supported: true,
+        tamper_protection_enabled: chance(90),
+        assigned_products: [%{"code" => "interceptX", "version" => "2024.3.1.5", "status" => "installed"}, %{"code" => "xdr", "version" => "2024.3.1.5", "status" => "installed"}],
+        last_seen_at: member.last_active_at,
+        last_agent_update_at: DateTime.add(member.last_active_at, -:rand.uniform(14), :day),
+        serial_number: if(platform != "linux" or chance(50), do: member.serial),
+        encryption_overall_status: if(member.encrypted?, do: "encrypted", else: "notEncrypted"),
+        online: DateTime.diff(now, member.last_active_at, :minute) < 60,
+        isolation_status: "notIsolated",
+        isolation_admin_isolated: false,
+        isolation_self_isolated: false,
+        cloned: false,
+        synced_at: provider.synced_at,
+        inserted_at: now,
+        updated_at: now
+      }
+    ]
+  end
+
+  defp fleet_sophos_row(_member, _account, _provider, _now), do: []
+
+  defp fleet_sophos_os(%{profile: :mac_laptop}), do: {"macOS", "macOS"}
+  defp fleet_sophos_os(%{profile: :linux_server}), do: {"linux", "Ubuntu"}
+  defp fleet_sophos_os(%{profile: :windows_server}), do: {"windows", "Windows Server"}
+  defp fleet_sophos_os(_member), do: {"windows", "Windows 11 Pro"}
+
   defp fleet_sentinelone_os(%{profile: :windows_laptop}), do: {"windows", "Windows 11 Pro", "laptop"}
   defp fleet_sentinelone_os(%{profile: :windows_server, os_version: version}), do: {"windows", "Windows Server #{if(String.starts_with?(version, "10.0.26100."), do: "2025", else: "2022")}", "server"}
   defp fleet_sentinelone_os(%{profile: :mac_laptop}), do: {"macos", "macOS", "laptop"}
@@ -2424,7 +2545,6 @@ defmodule Portal.Repo.Seeds do
       )
       |> Ecto.Changeset.put_change(:type, :client)
       |> Ecto.Changeset.put_change(:account_id, account.id)
-      |> Ecto.Changeset.put_change(:actor_id, member.person.actor.id)
       |> Portal.Devices.put_free_slug(account.id, Portal.Devices.owner_name(member.person.actor))
       |> Device.changeset()
       |> Safe.unscoped()
@@ -2465,6 +2585,7 @@ defmodule Portal.Repo.Seeds do
       ] ++ attested
     )
     |> Repo.update!()
+    |> tap(&insert_device_actor(&1, member.person.actor.id, member.last_active_at))
   end
 
   defp fleet_user_agent(member) do
@@ -2530,7 +2651,8 @@ defmodule Portal.Repo.Seeds do
         internet_resource: true,
         iceless: System.get_env("FEATURE_ICELESS_ENABLED") == "true",
         log_sinks: true,
-        device_posture: true
+        device_posture: true,
+        slug_changes: true
       })
       |> put_change(:metadata, %{
         stripe: %{
@@ -2552,6 +2674,7 @@ defmodule Portal.Repo.Seeds do
         api_refill_rate: 10_000,
         api_capacity: 100_000
       })
+      |> Account.changeset()
       |> Repo.insert!()
 
     other_account =
@@ -2566,6 +2689,7 @@ defmodule Portal.Repo.Seeds do
         [:name, :legal_name, :slug, :key]
       )
       |> put_change(:id, "9b9290bf-e1bc-4dd3-b401-511908262690")
+      |> Account.changeset()
       |> Repo.insert!()
 
     IO.puts("Created accounts: ")
@@ -2629,28 +2753,31 @@ defmodule Portal.Repo.Seeds do
       }
       |> Repo.insert!()
 
-    for {seed_account, seed_everyone_group} <- [
-          {account, everyone_group},
-          {other_account, other_everyone_group}
-        ] do
-      self_device_pool =
-        %Resource{account_id: seed_account.id}
-        |> cast(Resource.self_device_pool_attrs(), [:type, :device_membership_criteria, :name])
-        |> Resource.changeset()
+    [self_device_pool, _other_self_device_pool] =
+      for {seed_account, seed_everyone_group} <- [
+            {account, everyone_group},
+            {other_account, other_everyone_group}
+          ] do
+        self_device_pool =
+          %Resource{account_id: seed_account.id}
+          |> cast(Resource.self_device_pool_attrs(), [:type, :device_membership_criteria, :name])
+          |> Resource.changeset()
+          |> Repo.insert!()
+
+        %Policy{
+          account_id: seed_account.id,
+          group_id: seed_everyone_group.id,
+          resource_id: self_device_pool.id,
+          description: "Lets every actor reach their own devices."
+        }
         |> Repo.insert!()
 
-      %Policy{
-        account_id: seed_account.id,
-        group_id: seed_everyone_group.id,
-        resource_id: self_device_pool.id,
-        description: "Lets every actor reach their own devices."
-      }
-      |> Repo.insert!()
+        IO.puts("Created #{self_device_pool.name} pool for #{seed_account.name}:")
+        IO.puts("  <slug>.#{Portal.Device.domain()} - Device Pool - policy: Everyone")
+        IO.puts("")
 
-      IO.puts("Created #{self_device_pool.name} pool for #{seed_account.name}:")
-      IO.puts("  <slug>.#{Portal.Device.domain()} - Device Pool - policy: Everyone")
-      IO.puts("")
-    end
+        self_device_pool
+      end
 
     # Create auth providers for main account
     system_subject = %Authentication.Subject{
@@ -2704,7 +2831,7 @@ defmodule Portal.Repo.Seeds do
           is_verified: true,
           name: "Google",
           issuer: "https://accounts.google.com",
-          domain: "firezone.dev"
+          workspace_domains: ["firezone.dev"]
         },
         system_subject
       )
@@ -2715,8 +2842,7 @@ defmodule Portal.Repo.Seeds do
         %{
           is_verified: true,
           name: "Entra",
-          issuer: "https://login.microsoftonline.com/#{entra_tenant_id()}/v2.0",
-          tenant_id: entra_tenant_id()
+          tenant_ids: [entra_tenant_id()]
         },
         system_subject
       )
@@ -2757,12 +2883,18 @@ defmodule Portal.Repo.Seeds do
     unprivileged_actor_email = "firezone-unprivileged-1@localhost.local"
     admin_actor_email = "firezone@localhost.local"
 
+    # The password is set on insert. A later password change makes the
+    # Changes consumer delete the actor's client tokens, including the ones
+    # created below.
+    password_hash = Crypto.hash(:argon2, "Firezone1234")
+
     {:ok, unprivileged_actor} =
       %Actor{
         account_id: account.id,
         type: :account_user,
         name: "Firezone Unprivileged",
         email: unprivileged_actor_email,
+        password_hash: password_hash,
         allow_email_otp_sign_in: true
       }
       |> Repo.insert()
@@ -2790,14 +2922,15 @@ defmodule Portal.Repo.Seeds do
         type: :account_admin_user,
         name: "Firezone Admin",
         email: admin_actor_email,
+        password_hash: password_hash,
         allow_email_otp_sign_in: true
       })
 
-    {:ok, service_account_actor} =
+    {:ok, primary_client_actor} =
       Repo.insert(%Actor{
         account_id: account.id,
         type: :service_account,
-        name: "Backup Manager"
+        name: "CI Primary Client"
       })
 
     {:ok, pool_member_actor} =
@@ -2807,19 +2940,6 @@ defmodule Portal.Repo.Seeds do
         type: :service_account,
         name: "CI Pool Member Actor"
       })
-
-    # Set password on actors (no identity needed for userpass/email)
-    password_hash = Crypto.hash(:argon2, "Firezone1234")
-
-    unprivileged_actor =
-      unprivileged_actor
-      |> Ecto.Changeset.change(password_hash: password_hash)
-      |> Repo.update!()
-
-    admin_actor =
-      admin_actor
-      |> Ecto.Changeset.change(password_hash: password_hash)
-      |> Repo.update!()
 
     # Create separate OIDC identity (different issuer)
     {:ok, _admin_actor_oidc_identity} =
@@ -2872,7 +2992,7 @@ defmodule Portal.Repo.Seeds do
       }
 
       {:ok, token} =
-        Repo.insert(%ClientToken{
+        Repo.insert(%Portal.DeviceToken{
           auth_provider_id: userpass_provider.id,
           account_id: account.id,
           actor_id: identity.actor_id,
@@ -2917,7 +3037,6 @@ defmodule Portal.Repo.Seeds do
           )
           |> Ecto.Changeset.put_change(:type, :client)
           |> Ecto.Changeset.put_change(:account_id, subject.account.id)
-          |> Ecto.Changeset.put_change(:actor_id, subject.actor.id)
           |> Portal.Devices.put_free_slug(subject.account.id, Portal.Devices.owner_name(subject.actor))
           |> Device.changeset()
           |> Safe.unscoped()
@@ -2943,9 +3062,10 @@ defmodule Portal.Repo.Seeds do
           last_seen_remote_ip_location_lon: location_lon,
           last_seen_version: version,
           last_seen_at: DateTime.utc_now(),
-          client_token_id: token.id
+          token_id: token.id
         )
         |> Repo.update!()
+        |> insert_device_actor(subject.actor.id, DateTime.utc_now())
       end
     end
 
@@ -2953,34 +3073,23 @@ defmodule Portal.Repo.Seeds do
     other_unprivileged_actor_email = "other-unprivileged-1@localhost.local"
     other_admin_actor_email = "other@localhost.local"
 
-    {:ok, other_unprivileged_actor} =
+    {:ok, _other_unprivileged_actor} =
       Repo.insert(%Actor{
         account_id: other_account.id,
         type: :account_user,
         name: "Other Unprivileged",
-        email: other_unprivileged_actor_email
+        email: other_unprivileged_actor_email,
+        password_hash: password_hash
       })
 
-    {:ok, other_admin_actor} =
+    {:ok, _other_admin_actor} =
       Repo.insert(%Actor{
         account_id: other_account.id,
         type: :account_admin_user,
         name: "Other Admin",
-        email: other_admin_actor_email
+        email: other_admin_actor_email,
+        password_hash: password_hash
       })
-
-    # Set password on other_account actors (no identity needed for userpass/email)
-    password_hash = Crypto.hash(:argon2, "Firezone1234")
-
-    _other_unprivileged_actor =
-      other_unprivileged_actor
-      |> Ecto.Changeset.change(password_hash: password_hash)
-      |> Repo.update!()
-
-    _other_admin_actor =
-      other_admin_actor
-      |> Ecto.Changeset.change(password_hash: password_hash)
-      |> Repo.update!()
 
     {location_region, location_city, location_lat, location_lon} = Enum.random(@locations)
 
@@ -2996,7 +3105,7 @@ defmodule Portal.Repo.Seeds do
 
     # Create client token for unprivileged actor so policy authorizations can reference it
     {:ok, unprivileged_client_token} =
-      Repo.insert(%ClientToken{
+      Repo.insert(%Portal.DeviceToken{
         auth_provider_id: userpass_provider.id,
         account_id: account.id,
         actor_id: unprivileged_actor.id,
@@ -3009,7 +3118,7 @@ defmodule Portal.Repo.Seeds do
 
     # Create client token for admin actor so we can create client sessions
     {:ok, admin_client_token} =
-      Repo.insert(%ClientToken{
+      Repo.insert(%Portal.DeviceToken{
         auth_provider_id: userpass_provider.id,
         account_id: account.id,
         actor_id: admin_actor.id,
@@ -3052,11 +3161,11 @@ defmodule Portal.Repo.Seeds do
       }
     }
 
-    service_account_token =
-      %ClientToken{
+    primary_client_token =
+      %Portal.DeviceToken{
         id: "7da7d1cd-111c-44a7-b5ac-4027b9d230e5",
-        account_id: service_account_actor.account_id,
-        actor_id: service_account_actor.id,
+        account_id: primary_client_actor.account_id,
+        actor_id: primary_client_actor.id,
         secret_salt: "kKKA7dtf3TJk0-1O2D9N1w",
         secret_hash: "5c1d6795ea1dd08b6f4fd331eeaffc12032ba171d227f328446f2d26b96437e5",
         expires_at: DateTime.utc_now() |> DateTime.add(365, :day)
@@ -3064,7 +3173,7 @@ defmodule Portal.Repo.Seeds do
       |> Repo.insert!()
 
     pool_member_token =
-      %ClientToken{
+      %Portal.DeviceToken{
         id: "fe2bf22d-0986-433a-85ed-a8f37c90a34b",
         account_id: pool_member_actor.account_id,
         actor_id: pool_member_actor.id,
@@ -3086,8 +3195,8 @@ defmodule Portal.Repo.Seeds do
       }
     }
 
-    service_account_actor_encoded_token =
-      "n" <> Authentication.encode_fragment!(service_account_token)
+    primary_client_encoded_token =
+      "n" <> Authentication.encode_fragment!(primary_client_token)
 
     # Email tokens are generated during sign-in flow, not pre-generated
     unprivileged_actor_email_token = "<generated during sign-in>"
@@ -3105,10 +3214,10 @@ defmodule Portal.Repo.Seeds do
       )
     end
 
-    IO.puts("  #{service_account_actor.name} token: #{service_account_actor_encoded_token}")
+    IO.puts("  #{primary_client_actor.name} token: #{primary_client_encoded_token}")
     IO.puts("")
 
-    seed_device_pool_load(account, admin_subject, everyone_group)
+    load_device_pools = seed_device_pool_load(account, admin_subject, everyone_group)
 
     # Pinned so auto-assigned IPs never randomly collide with the pool member's 100.64.0.2.
     {:ok, user_iphone} =
@@ -3230,7 +3339,7 @@ defmodule Portal.Repo.Seeds do
           firezone_id: pool_member_firezone_id,
           public_key: :crypto.strong_rand_bytes(32) |> Base.encode64(),
           device_uuid: "POOL-#{Ecto.UUID.generate()}",
-          # Pinned so the static-device-pool test can target a known tun IP.
+          # Pinned so the browse-device-pools test can check the address its member resolves to.
           ipv4: "100.64.0.2",
           ipv6: "fd00:2021:1111::2"
         },
@@ -3265,7 +3374,7 @@ defmodule Portal.Repo.Seeds do
     all_actors = [
       unprivileged_actor,
       admin_actor,
-      service_account_actor | other_actors
+      primary_client_actor | other_actors
     ]
 
     actor_ids = Enum.map(all_actors, & &1.id)
@@ -3407,11 +3516,11 @@ defmodule Portal.Repo.Seeds do
     }
     |> Repo.insert!()
 
-    # Add service account (Backup Manager) to synced group
+    # Add service account (CI Primary Client) to synced group
     %Membership{
       group_id: synced_group.id,
-      actor_id: service_account_actor.id,
-      account_id: service_account_actor.account_id
+      actor_id: primary_client_actor.id,
+      account_id: primary_client_actor.account_id
     }
     |> Repo.insert!()
 
@@ -3482,11 +3591,18 @@ defmodule Portal.Repo.Seeds do
       |> Ecto.Changeset.put_change(:account_id, account.id)
       |> Repo.insert!()
 
+    legacy_gateway_actor =
+      %Portal.Actor{account_id: site.account_id, type: :legacy_gateway, name: "Legacy Gateway"}
+      |> Ecto.Changeset.change()
+      |> Portal.Actor.changeset()
+      |> Repo.insert!()
+
     # Create gateway token with static values
     gateway_token =
-      %Portal.GatewayToken{
+      %Portal.DeviceToken{
         id: "2274560b-e97b-45e4-8b34-679c7617e98d",
         account_id: site.account_id,
+        actor_id: legacy_gateway_actor.id,
         site_id: site.id,
         secret_salt: "uQyisyqrvYIIitMXnSJFKQ",
         secret_hash: "876f20e8d4de25d5ffac40733f280782a7d8097347d77415ab6e4e548f13d2ee"
@@ -3788,8 +3904,8 @@ defmodule Portal.Repo.Seeds do
       create_resource(
         %{
           type: :device_pool,
-          name: "CI Static Pool",
-          address_description: "CI integration test static device pool",
+          name: "CI Pool",
+          address_description: "CI integration test device pool",
           device_membership_criteria:
             Portal.Resource.DeviceMembershipCriteria.devices([pool_member_device.id]),
           filters: []
@@ -3980,13 +4096,25 @@ defmodule Portal.Repo.Seeds do
     {:ok, _} =
       create_policy.(
         %{
-          description: "All Access To CI Static Pool",
+          description: "All Access To CI Pool",
           # synced_group, not everyone_group: service accounts don't auto-join Everyone.
           group_id: synced_group.id,
           resource_id: pool_resource.id
         },
         admin_subject
       )
+
+    for resource <- [self_device_pool | load_device_pools] do
+      {:ok, _} =
+        create_policy.(
+          %{
+            description: "Synced Group Access To #{resource.name}",
+            group_id: synced_group.id,
+            resource_id: resource.id
+          },
+          admin_subject
+        )
+    end
 
     IO.puts("Policies Created")
     IO.puts("")
@@ -4099,14 +4227,14 @@ defmodule Portal.Repo.Seeds do
         )
     }
 
-    seed_audit_logs(account, subjects, service_account_actor, api_token_id)
+    seed_audit_logs(account, subjects, primary_client_actor, api_token_id)
 
     # Last, so the fleet's auto-assigned tunnel addresses cannot collide with
     # the hand-picked ones the Clients and Gateways above are seeded with.
     fleet = seed_posture_fleet(account, posture_providers, DateTime.utc_now() |> DateTime.truncate(:microsecond))
 
     IO.puts("Device posture fleet seeded (#{fleet.members} devices, SEED_FLEET_SIZE to change)")
-    IO.puts("  Intune #{fleet.intune}, Iru #{fleet.iru}, Defender #{fleet.defender}, Santa #{fleet.santa}, SentinelOne #{fleet.sentinelone}")
+    IO.puts("  Intune #{fleet.intune}, Iru #{fleet.iru}, Defender #{fleet.defender}, Santa #{fleet.santa}, SentinelOne #{fleet.sentinelone}, Sophos #{fleet.sophos}")
     IO.puts("  #{fleet.clients} Firezone Clients across #{fleet.people} people")
   end
 end

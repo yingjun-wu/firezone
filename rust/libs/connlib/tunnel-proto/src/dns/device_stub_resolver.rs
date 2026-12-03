@@ -1,19 +1,20 @@
 use crate::{
-    dns::{self, device_slug_in},
+    dns::{self, device_slug_in, is_in_device_domain_in},
     expiring_map::{self, ExpiringMap},
     messages::client::FailReason,
 };
 use dns_types::DomainName;
+use fast_random_state::FastRandomState;
+use jiff::{SignedDuration, Timestamp};
 use smallvec::{SmallVec, smallvec};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{HashMap, VecDeque},
     iter,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
-    time::{Duration, Instant},
 };
 
-/// How long to wait for the portal to resolve a device name before giving up.
-const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long to wait for the portal to answer a query before giving up.
+const QUERY_TIMEOUT: SignedDuration = SignedDuration::from_secs(5);
 
 /// TTL used in synthesised DNS responses for device resolutions.
 ///
@@ -25,10 +26,17 @@ const DNS_TTL: u32 = 1;
 pub struct DeviceStubResolver {
     device_domain: DomainName,
     cache_answers: bool,
-    resolved: BTreeMap<DomainName, (Ipv4Addr, Ipv6Addr)>,
-    pending: ExpiringMap<DomainName, SmallVec<[PendingQuery; 2]>>,
+    resolved: HashMap<DomainName, (Ipv4Addr, Ipv6Addr), FastRandomState>,
+    pending: ExpiringMap<PortalQuery, SmallVec<[PendingQuery; 2]>>,
 
     events: VecDeque<Event>,
+}
+
+/// A question for the portal, shared by every DNS query waiting on its answer.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum PortalQuery {
+    Resolve(DomainName),
+    Browse(DomainName),
 }
 
 pub(crate) enum ResolveStrategy {
@@ -43,6 +51,9 @@ pub(crate) enum ResolveStrategy {
 #[derive(Debug)]
 pub(crate) enum Event {
     QueryDomain {
+        domain: DomainName,
+    },
+    BrowseDomain {
         domain: DomainName,
     },
     SendResponse {
@@ -74,15 +85,26 @@ impl Default for DeviceStubResolver {
 }
 
 impl DeviceStubResolver {
-    pub(crate) fn set_device_domain(&mut self, domain: DomainName) -> anyhow::Result<()> {
-        self.configure(domain, true)
+    pub(crate) fn device_domain(&self) -> &DomainName {
+        &self.device_domain
+    }
+
+    pub(crate) fn caches_answers(&self) -> bool {
+        self.cache_answers
+    }
+
+    pub(crate) fn handles_query(&self, query: &dns_types::Query) -> bool {
+        let domain = query.domain();
+        (query.qtype() == dns_types::RecordType::PTR
+            && is_in_device_domain_in(&domain, &self.device_domain))
+            || device_slug_in(&domain, &self.device_domain).is_some()
     }
 
     pub(crate) fn configure(
         &mut self,
         domain: DomainName,
         cache_answers: bool,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         anyhow::ensure!(
             !domain.to_string().trim_end_matches('.').is_empty(),
             "device domain must not be root"
@@ -91,8 +113,9 @@ impl DeviceStubResolver {
             self.clear_cache();
             self.device_domain = domain;
             self.cache_answers = cache_answers;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     pub(crate) fn clear_cache(&mut self) {
@@ -117,15 +140,27 @@ impl DeviceStubResolver {
         local: SocketAddr,
         remote: SocketAddr,
         transport: dns::Transport,
-        now: Instant,
+        now: Timestamp,
     ) -> ResolveStrategy {
         let domain = query.domain();
+        let qtype = query.qtype();
+
+        if qtype == dns_types::RecordType::PTR
+            && is_in_device_domain_in(&domain, &self.device_domain)
+        {
+            return self.ask_portal(
+                PortalQuery::Browse(domain),
+                query,
+                local,
+                remote,
+                transport,
+                now,
+            );
+        }
 
         if device_slug_in(&domain, &self.device_domain).is_none() {
             return ResolveStrategy::Passthrough;
         }
-
-        let qtype = query.qtype();
 
         // Only A and AAAA are answered from device resolutions; for any other
         // qtype, the name exists but we have no records of that type (NOERROR + empty).
@@ -145,27 +180,14 @@ impl DeviceStubResolver {
             ));
         }
 
-        let pending = PendingQuery {
+        self.ask_portal(
+            PortalQuery::Resolve(domain),
+            query,
             local,
             remote,
             transport,
-            query: query.clone(),
-        };
-
-        if let Some(waiters) = self.pending.get_mut(&domain) {
-            waiters.push(pending);
-
-            return ResolveStrategy::Pending;
-        }
-
-        self.pending
-            .insert(domain.clone(), smallvec![pending], now, QUERY_TIMEOUT);
-
-        tracing::debug!(%domain, "Querying portal for device name");
-
-        self.events.push_back(Event::QueryDomain { domain });
-
-        ResolveStrategy::Pending
+            now,
+        )
     }
 
     pub(crate) fn handle_device_domain_resolved(
@@ -173,7 +195,7 @@ impl DeviceStubResolver {
         domain: DomainName,
         result: Result<(Ipv4Addr, Ipv6Addr), FailReason>,
     ) {
-        let Some(pending) = self.pending.remove(&domain) else {
+        let Some(pending) = self.pending.remove(&PortalQuery::Resolve(domain.clone())) else {
             tracing::debug!(%domain, "Received device resolution for unknown query");
             return;
         };
@@ -186,60 +208,118 @@ impl DeviceStubResolver {
             self.resolved.insert(domain, (ipv4, ipv6));
         }
 
-        for pending in pending.value {
-            let response = match result {
-                Ok((ipv4, ipv6)) => {
-                    build_response(&pending.query, pending.query.domain(), ipv4, ipv6)
-                }
-                Err(FailReason::NotFound) => dns_types::Response::nxdomain(&pending.query),
-                Err(
-                    FailReason::Offline
-                    | FailReason::VersionMismatch
-                    | FailReason::Forbidden
-                    | FailReason::Disabled
-                    | FailReason::AmbiguousAddress
-                    | FailReason::MissingAddress
-                    | FailReason::InvalidAddress
-                    | FailReason::Unknown,
-                ) => dns_types::Response::servfail(&pending.query),
-            };
+        self.respond(pending.value, |query| match &result {
+            Ok((ipv4, ipv6)) => build_response(query, query.domain(), *ipv4, *ipv6),
+            Err(reason) => failure_response(query, reason),
+        });
+    }
 
-            self.events.push_back(Event::SendResponse {
-                local: pending.local,
-                remote: pending.remote,
-                transport: pending.transport,
-                response,
-            });
-        }
+    /// Answers the PTR queries for `domain` with the names the portal listed, the TTL, in
+    /// seconds, it gave them and how many names there are in all.
+    ///
+    /// The answer keeps as many of the names as fit in a DNS message and notes how many
+    /// it lists if that is fewer than all of them.
+    pub(crate) fn handle_device_domain_browsed(
+        &mut self,
+        domain: DomainName,
+        result: Result<(Vec<DomainName>, u32, usize), FailReason>,
+    ) {
+        let Some(pending) = self.pending.remove(&PortalQuery::Browse(domain.clone())) else {
+            tracing::debug!(%domain, "Received device domain listing for unknown query");
+            return;
+        };
+
+        tracing::debug!(%domain, ?result, "Device domain browsed");
+
+        self.respond(pending.value, |query| match &result {
+            Ok((names, ttl, total)) => {
+                let records = names
+                    .iter()
+                    .map(|name| (query.domain(), *ttl, dns_types::records::ptr(name.clone())));
+
+                let (builder, listed) =
+                    dns_types::ResponseBuilder::for_query(query, dns_types::ResponseCode::NOERROR)
+                        .with_records_that_fit(records);
+                let note = (listed < *total).then(|| format!("Lists {listed} of {total} names"));
+
+                builder.with_note(note).build()
+            }
+            Err(reason) => failure_response(query, reason),
+        });
     }
 
     pub(crate) fn poll_event(&mut self) -> Option<Event> {
         self.events.pop_front()
     }
 
-    pub(crate) fn handle_timeout(&mut self, now: Instant) {
+    pub(crate) fn handle_timeout(&mut self, now: Timestamp) {
         self.pending.handle_timeout(now);
         while let Some(expiring_map::Event::EntryExpired {
-            key: domain,
+            key: question,
             value: waiters,
         }) = self.pending.poll_event()
         {
-            tracing::debug!(%domain, "Pending device DNS query timed out; returning SERVFAIL");
+            tracing::debug!(
+                ?question,
+                "Pending device DNS query timed out; returning SERVFAIL"
+            );
 
-            for pending in waiters {
-                let response = dns_types::Response::servfail(&pending.query);
-                self.events.push_back(Event::SendResponse {
-                    local: pending.local,
-                    remote: pending.remote,
-                    transport: pending.transport,
-                    response,
-                });
-            }
+            self.respond(waiters, dns_types::Response::servfail);
         }
     }
 
-    pub(crate) fn poll_timeout(&self) -> Option<Instant> {
+    pub(crate) fn poll_timeout(&self) -> Option<Timestamp> {
         self.pending.poll_timeout()
+    }
+
+    fn ask_portal(
+        &mut self,
+        question: PortalQuery,
+        query: &dns_types::Query,
+        local: SocketAddr,
+        remote: SocketAddr,
+        transport: dns::Transport,
+        now: Timestamp,
+    ) -> ResolveStrategy {
+        let pending = PendingQuery {
+            local,
+            remote,
+            transport,
+            query: query.clone(),
+        };
+
+        if let Some(waiters) = self.pending.get_mut(&question) {
+            waiters.push(pending);
+
+            return ResolveStrategy::Pending;
+        }
+
+        self.pending
+            .insert(question.clone(), smallvec![pending], now, QUERY_TIMEOUT);
+
+        tracing::debug!(?question, "Asking portal");
+
+        self.events.push_back(match question {
+            PortalQuery::Resolve(domain) => Event::QueryDomain { domain },
+            PortalQuery::Browse(domain) => Event::BrowseDomain { domain },
+        });
+
+        ResolveStrategy::Pending
+    }
+
+    fn respond(
+        &mut self,
+        waiters: SmallVec<[PendingQuery; 2]>,
+        response: impl Fn(&dns_types::Query) -> dns_types::Response,
+    ) {
+        for pending in waiters {
+            self.events.push_back(Event::SendResponse {
+                response: response(&pending.query),
+                local: pending.local,
+                remote: pending.remote,
+                transport: pending.transport,
+            });
+        }
     }
 }
 
@@ -267,10 +347,28 @@ fn build_response(
     }
 }
 
+fn failure_response(query: &dns_types::Query, reason: &FailReason) -> dns_types::Response {
+    match reason {
+        FailReason::NotFound => dns_types::Response::nxdomain(query),
+        // The name exists but holds no records of the queried type.
+        FailReason::NotADevice => dns_types::Response::no_error(query),
+        FailReason::Offline
+        | FailReason::VersionMismatch
+        | FailReason::Forbidden
+        | FailReason::Disabled
+        | FailReason::AmbiguousAddress
+        | FailReason::MissingAddress
+        | FailReason::InvalidAddress
+        | FailReason::Unknown => dns_types::Response::servfail(query),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::net::IpAddr;
+
+    const T0: Timestamp = Timestamp::UNIX_EPOCH;
 
     const LOCAL: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 53);
     const REMOTE: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 12345);
@@ -311,6 +409,28 @@ mod tests {
             ),
             ResolveStrategy::Pending
         ));
+    }
+
+    #[test]
+    fn configured_domain_applies_to_browse_and_cancels_pending_browse() {
+        let mut resolver = DeviceStubResolver::default();
+        resolver.configure(domain("devices.example.test"), true).unwrap();
+        assert!(matches!(
+            handle(&mut resolver, "devices.example.test", dns_types::RecordType::PTR),
+            ResolveStrategy::Pending
+        ));
+        assert!(matches!(drain(&mut resolver).as_slice(), [Event::BrowseDomain { .. }]));
+        assert!(matches!(
+            handle(&mut resolver, "firezone.network", dns_types::RecordType::PTR),
+            ResolveStrategy::Passthrough
+        ));
+        resolver.clear_cache();
+        assert!(matches!(
+            drain(&mut resolver).as_slice(),
+            [Event::SendResponse { response, .. }] if response.response_code() == dns_types::ResponseCode::SERVFAIL
+        ));
+        resolver.handle_device_domain_browsed(domain("devices.example.test"), Ok((vec![], 1, 0)));
+        assert!(resolver.poll_event().is_none());
     }
 
     #[test]
@@ -417,7 +537,7 @@ mod tests {
             LOCAL,
             remote,
             dns::Transport::Tcp,
-            Instant::now(),
+            T0,
         );
         drain(&mut resolver);
 
@@ -495,24 +615,23 @@ mod tests {
     #[test]
     fn pending_query_times_out_with_servfail() {
         let mut resolver = DeviceStubResolver::default();
-        let now = Instant::now();
         resolver.handle_query(
             &query(DEVICE, dns_types::RecordType::A),
             LOCAL,
             REMOTE,
             dns::Transport::Udp,
-            now,
+            T0,
         );
         resolver.handle_query(
             &query(DEVICE, dns_types::RecordType::A).with_id(42),
             LOCAL,
             REMOTE,
             dns::Transport::Udp,
-            now + Duration::from_secs(1),
+            T0 + SignedDuration::from_secs(1),
         );
         drain(&mut resolver);
 
-        resolver.handle_timeout(now + QUERY_TIMEOUT);
+        resolver.handle_timeout(T0 + QUERY_TIMEOUT);
 
         let events = drain(&mut resolver);
         assert_eq!(events.len(), 2);
@@ -528,6 +647,120 @@ mod tests {
         assert!(resolver.poll_event().is_none());
     }
 
+    #[test]
+    fn asks_the_portal_once_for_ptr_queries_in_the_device_domain() {
+        let mut resolver = DeviceStubResolver::default();
+
+        for domain in ["firezone.network", DEVICE, "a.b.firezone.network", DEVICE] {
+            let s = handle(&mut resolver, domain, dns_types::RecordType::PTR);
+
+            assert!(matches!(s, ResolveStrategy::Pending), "{domain}");
+        }
+        let s = handle(&mut resolver, "example.com", dns_types::RecordType::PTR);
+        assert!(matches!(s, ResolveStrategy::Passthrough));
+
+        let browsed = drain(&mut resolver)
+            .into_iter()
+            .map(|event| {
+                let Event::BrowseDomain { domain } = event else {
+                    panic!("unexpected event: {event:?}")
+                };
+
+                domain.to_string()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            browsed,
+            ["firezone.network", DEVICE, "a.b.firezone.network"]
+        );
+    }
+
+    #[test]
+    fn answers_ptr_queries_with_the_listed_names_for_the_portal_ttl() {
+        let mut resolver = DeviceStubResolver::default();
+        handle(
+            &mut resolver,
+            "firezone.network",
+            dns_types::RecordType::PTR,
+        );
+        drain(&mut resolver);
+
+        resolver.handle_device_domain_browsed(
+            domain("firezone.network"),
+            Ok((vec![domain("your-devices.firezone.network")], 30, 1)),
+        );
+
+        let events = drain(&mut resolver);
+        let [Event::SendResponse { response, .. }] = events.as_slice() else {
+            panic!("unexpected events: {events:?}")
+        };
+        let expected = dns_types::records::ptr(domain("your-devices.firezone.network"));
+        assert_eq!(response.response_code(), dns_types::ResponseCode::NOERROR);
+        assert_eq!(response.records().count(), 1);
+        assert!(
+            response
+                .records()
+                .all(|r| r.data() == &expected && r.ttl().as_secs() == 30)
+        );
+    }
+
+    #[test]
+    fn lists_the_first_names_that_fit_in_a_message_and_notes_how_many() {
+        let mut resolver = DeviceStubResolver::default();
+        resolver.handle_query(
+            &query("all-devices.firezone.network", dns_types::RecordType::PTR).with_edns(),
+            LOCAL,
+            REMOTE,
+            dns::Transport::Tcp,
+            T0,
+        );
+        drain(&mut resolver);
+        let names = (0..2_000)
+            .map(|n| domain(&format!("{}-{n}.firezone.network", "a".repeat(40))))
+            .collect::<Vec<_>>();
+
+        resolver.handle_device_domain_browsed(
+            domain("all-devices.firezone.network"),
+            Ok((names.clone(), 30, 3_000)),
+        );
+
+        let events = drain(&mut resolver);
+        let [Event::SendResponse { response, .. }] = events.as_slice() else {
+            panic!("unexpected events: {events:?}")
+        };
+        let bytes = response.clone().into_bytes(u16::MAX);
+        let response = dns_types::Response::parse(&bytes).unwrap();
+        let listed = response.records().count();
+        assert!(!response.truncated());
+        assert!(bytes.len() > 65_000, "the listing fills the message");
+        assert!(
+            response
+                .records()
+                .zip(&names)
+                .all(|(r, name)| r.data() == &dns_types::records::ptr(name.clone()))
+        );
+        assert_eq!(
+            response.note(),
+            Some(format!("Lists {listed} of 3000 names").as_str())
+        );
+    }
+
+    #[test]
+    fn a_name_that_is_not_a_device_has_no_addresses() {
+        let mut resolver = DeviceStubResolver::default();
+        handle(&mut resolver, DEVICE, dns_types::RecordType::A);
+        drain(&mut resolver);
+
+        resolver.handle_device_domain_resolved(domain(DEVICE), Err(FailReason::NotADevice));
+
+        let events = drain(&mut resolver);
+        let [Event::SendResponse { response, .. }] = events.as_slice() else {
+            panic!("unexpected events: {events:?}")
+        };
+        assert_eq!(response.response_code(), dns_types::ResponseCode::NOERROR);
+        assert_eq!(response.records().count(), 0);
+    }
+
     fn handle(
         resolver: &mut DeviceStubResolver,
         domain: &str,
@@ -538,7 +771,7 @@ mod tests {
             LOCAL,
             REMOTE,
             dns::Transport::Udp,
-            Instant::now(),
+            T0,
         )
     }
 

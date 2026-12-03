@@ -1,5 +1,17 @@
 import Config
 
+otlp_metrics_endpoint = Portal.Config.env_var_to_config!(:otlp_metrics_endpoint)
+otlp_traces_endpoint = Portal.Config.env_var_to_config!(:otlp_traces_endpoint)
+
+otlp_auth =
+  Portal.Config.env_var_to_config!(:otlp_auth) ||
+    {:headers, Portal.Config.env_var_to_config!(:otel_exporter_otlp_headers)}
+
+if otlp_auth == :azure_managed_identity and
+     Enum.any?([otlp_metrics_endpoint, otlp_traces_endpoint], &(&1 && URI.parse(&1).scheme == "http")) do
+  raise "OTLP_METRICS_ENDPOINT and OTLP_TRACES_ENDPOINT must use https when OTLP_AUTH is azure-managed-identity"
+end
+
 if config_env() == :prod do
   import Portal.Config, only: [env_var_to_config!: 1, env_var_to_config: 1]
 
@@ -108,13 +120,39 @@ if config_env() == :prod do
            {:parameters, Keyword.merge(database_parameters, application_name: "poller")}
          ] ++ direct_pool_base_opts
 
+  # The private ops dashboard's own database on the same server, with its own user
+  ops_database_password_opts =
+    cond do
+      env_var_to_config!(:database_entra_auth) ->
+        [
+          {:configure,
+           {Portal.Azure.ManagedIdentity, :put_database_token, [env_var_to_config(:ops_azure_client_id)]}}
+        ]
+
+      env_var_to_config(:ops_database_password) ->
+        [{:password, env_var_to_config!(:ops_database_password)}]
+
+      true ->
+        []
+    end
+
+  config :portal,
+         PortalOps.Repo,
+         direct_pool_base_opts
+         |> Keyword.drop([:configure, :password])
+         |> Keyword.merge(
+           database: env_var_to_config!(:ops_database_name),
+           username: env_var_to_config!(:ops_database_user),
+           pool_size: 2,
+           parameters: Keyword.merge(database_parameters, application_name: "ops")
+         )
+         |> Kernel.++(ops_database_password_opts)
+
   config :portal, Portal.ChangeLogs.Consumer,
-    enabled: env_var_to_config!(:change_logs_replication_enabled),
     replication_slot_name: env_var_to_config!(:database_change_logs_replication_slot_name),
     publication_name: env_var_to_config!(:database_change_logs_publication_name)
 
   config :portal, Portal.Changes.Consumer,
-    enabled: env_var_to_config!(:changes_replication_enabled),
     region: env_var_to_config!(:region),
     replication_slot_name: env_var_to_config!(:database_changes_replication_slot_name),
     publication_name: env_var_to_config!(:database_changes_publication_name)
@@ -133,6 +171,14 @@ if config_env() == :prod do
   config :portal, Portal.Google.AuthProvider,
     client_id: env_var_to_config!(:google_oidc_client_id),
     client_secret: env_var_to_config!(:google_oidc_client_secret)
+
+  config :portal, PortalOps.Google,
+    client_id: env_var_to_config!(:ops_google_oidc_client_id),
+    client_secret: env_var_to_config!(:ops_google_oidc_client_secret)
+
+  config :portal, Portal.GitHub.AuthProvider,
+    client_id: env_var_to_config!(:github_oauth_client_id),
+    client_secret: env_var_to_config!(:github_oauth_client_secret)
 
   config :portal, Portal.Google.SyncAuthorization,
     client_id: env_var_to_config!(:google_sync_authz_client_id),
@@ -201,10 +247,6 @@ if config_env() == :prod do
            if(env_var_to_config(:stripe_plan_product_ids) != [],
              do: [plan_product_ids: env_var_to_config!(:stripe_plan_product_ids)],
              else: []
-           ) ++
-           if(env_var_to_config(:stripe_adhoc_device_product_id),
-             do: [adhoc_device_product_id: env_var_to_config!(:stripe_adhoc_device_product_id)],
-             else: []
            )
 
   config :portal, region: env_var_to_config!(:region)
@@ -222,6 +264,18 @@ if config_env() == :prod do
     outbound_email_adapter_configured?: !!env_var_to_config!(:outbound_email_adapter)
 
   config :portal, web_external_url: env_var_to_config!(:web_external_url)
+  config :portal, data_residency_region: env_var_to_config!(:data_residency_region)
+
+  config :portal, slug_registry_table_url: env_var_to_config!(:slug_registry_table_url)
+  config :portal,
+    device_ca_key_storage: env_var_to_config!(:device_ca_key_storage),
+    device_ca_key_vault_url: env_var_to_config!(:device_ca_key_vault_url)
+
+  config :portal,
+    region_transfer_outbox_url: env_var_to_config!(:region_transfer_outbox_url),
+    region_transfer_inbox_url: env_var_to_config!(:region_transfer_inbox_url)
+
+  config :portal, avatars_container_url: env_var_to_config!(:avatars_container_url)
 
   # Shared cookie and proxy config (used by both Web and API endpoints)
   config :portal,
@@ -240,6 +294,11 @@ if config_env() == :prod do
     flow_logs_api_url: env_var_to_config!(:flow_logs_api_url),
     flow_logs_upload_interval_secs: env_var_to_config!(:flow_logs_upload_interval_secs)
 
+  config :portal,
+    otlp_metrics_ingest_url: env_var_to_config!(:otlp_metrics_ingest_url),
+    otlp_metrics_export_interval_secs: env_var_to_config!(:otlp_metrics_export_interval_secs),
+    otel_ingest_jwt_private_key: env_var_to_config!(:otel_ingest_jwt_private_key)
+
   config :portal, Portal.S3.APIClient,
     access_key_id: env_var_to_config!(:log_sinks_aws_access_key_id),
     secret_access_key: env_var_to_config!(:log_sinks_aws_secret_access_key),
@@ -251,6 +310,9 @@ if config_env() == :prod do
     # Delete expired policy_authorizations every minute
     {"* * * * *", Portal.Workers.DeleteExpiredPolicyAuthorizations},
 
+    # Log an error when outbound emails stop getting delivery reports
+    {"* * * * *", Portal.Workers.CheckOutboundEmailDeliveryLag},
+
     # Delete policy_authorizations whose device postures stopped holding
     {"*/15 * * * *", Portal.Workers.DeleteStalePostureAuthorizations},
 
@@ -259,6 +321,16 @@ if config_env() == :prod do
 
     # Refresh cached OCSP statuses hourly, for CAs that publish no list
     {"45 3 * * *", Portal.Ocsp.Scheduler},
+
+    # Release registry slugs this region no longer holds locally: a claim whose
+    # local write rolled back, or the slugs of a deleted account
+    {"*/30 * * * *", Portal.Workers.SweepSlugRegistry},
+
+    # Queue the device CA of accounts that have none yet
+    {"*/10 * * * *", Portal.Workers.ProvisionMissingDeviceCAs},
+
+    # Delete profile photos that no identity links to any more
+    {"30 4 * * *", Portal.Avatars.Prune},
 
     # Schedule Entra directory sync daily; Graph change notifications cover
     # the hours in between
@@ -278,6 +350,9 @@ if config_env() == :prod do
 
     # Schedule SentinelOne device inventory sync every 2 hours
     {"35 */2 * * *", Portal.SentinelOne.Scheduler},
+
+    # Schedule Sophos device inventory sync every 2 hours
+    {"45 */2 * * *", Portal.Sophos.Scheduler},
 
     # Group membership changes do not produce user push notifications, so run
     # a full Google directory sync every four hours.
@@ -313,6 +388,8 @@ if config_env() == :prod do
      args: %{provider: "santa", frequency: "daily"}},
     {"0 9 * * *", Portal.Workers.SyncErrorNotification,
      args: %{provider: "sentinelone", frequency: "daily"}},
+    {"0 9 * * *", Portal.Workers.SyncErrorNotification,
+     args: %{provider: "sophos", frequency: "daily"}},
 
     # Directory sync error notifications - every 3 days for medium error count
     {"0 9 */3 * *", Portal.Workers.SyncErrorNotification,
@@ -331,6 +408,8 @@ if config_env() == :prod do
      args: %{provider: "santa", frequency: "three_days"}},
     {"0 9 */3 * *", Portal.Workers.SyncErrorNotification,
      args: %{provider: "sentinelone", frequency: "three_days"}},
+    {"0 9 */3 * *", Portal.Workers.SyncErrorNotification,
+     args: %{provider: "sophos", frequency: "three_days"}},
 
     # Directory sync error notifications - weekly for high error count
     {"0 9 * * 1", Portal.Workers.SyncErrorNotification,
@@ -349,6 +428,8 @@ if config_env() == :prod do
      args: %{provider: "santa", frequency: "weekly"}},
     {"0 9 * * 1", Portal.Workers.SyncErrorNotification,
      args: %{provider: "sentinelone", frequency: "weekly"}},
+    {"0 9 * * 1", Portal.Workers.SyncErrorNotification,
+     args: %{provider: "sophos", frequency: "weekly"}},
 
     # Log sink delivery error notifications
     {"0 9 * * *", Portal.Workers.LogSinkErrorNotification},
@@ -393,6 +474,18 @@ if config_env() == :prod do
     {"* * * * *", Portal.Workers.SweepAccountDeletions}
   ]
 
+  posthog_project_api_key = env_var_to_config(:posthog_project_api_key)
+  posthog_host = env_var_to_config(:posthog_host)
+  posthog_enabled? = not is_nil(posthog_project_api_key) and not is_nil(posthog_host)
+
+  oban_crontab =
+    if posthog_enabled? do
+      # Send the product analytics snapshot daily
+      oban_crontab ++ [{"0 6 * * *", Portal.Workers.ProductAnalyticsSnapshot}]
+    else
+      oban_crontab
+    end
+
   config :portal, Oban,
     notifier: Oban.Notifiers.PG,
     peer: Oban.Peers.Database,
@@ -403,6 +496,7 @@ if config_env() == :prod do
     ],
     queues: [
       default: 10,
+      device_ca: 2,
       crl_scheduler: 1,
       crl_sync: 5,
       ocsp_scheduler: 1,
@@ -421,6 +515,8 @@ if config_env() == :prod do
       santa_sync: 5,
       sentinelone_scheduler: 1,
       sentinelone_sync: 5,
+      sophos_scheduler: 1,
+      sophos_sync: 5,
       google_scheduler: 1,
       google_sync: 5,
       google_subscriptions: 1,
@@ -610,7 +706,9 @@ if config_env() == :prod do
 
     config :portal, PortalAPI.RateLimit,
       refill_rate: env_var_to_config!(:api_refill_rate),
-      capacity: env_var_to_config!(:api_capacity)
+      capacity: env_var_to_config!(:api_capacity),
+      read_refill_rate: env_var_to_config!(:api_read_refill_rate),
+      read_capacity: env_var_to_config!(:api_read_capacity)
 
     config :portal, PortalAPI.Plugs.MCPRateLimit,
       refill_rate: env_var_to_config!(:api_refill_rate),
@@ -634,25 +732,54 @@ if config_env() == :prod do
   ##### PortalOps Endpoint ######
   ###############################
 
-  config :portal, PortalOps.Endpoint,
-    http: [
-      ip: env_var_to_config!(:phoenix_listen_address).address,
-      port: env_var_to_config!(:phoenix_http_ops_port),
-      http_1_options: env_var_to_config!(:phoenix_http_protocol_options)
-    ],
-    url: [
-      scheme: "http",
-      host: "localhost",
-      port: env_var_to_config!(:phoenix_http_ops_port),
-      path: nil
-    ],
-    secret_key_base: env_var_to_config!(:ops_secret_key_base),
-    live_view: [
-      signing_salt: env_var_to_config!(:ops_live_view_signing_salt)
-    ],
-    check_origin: [
-      "//#{env_var_to_config!(:ops_websocket_origin)}:#{env_var_to_config!(:ops_websocket_port)}"
-    ]
+  ops_https =
+    case env_var_to_config(:phoenix_https_ops_port) do
+      nil ->
+        []
+
+      port ->
+        sni_hosts = env_var_to_config!(:phoenix_https_ops_sni_hosts)
+
+        if sni_hosts == %{} do
+          raise "PHOENIX_HTTPS_OPS_SNI_HOSTS must be set when PHOENIX_HTTPS_OPS_PORT is set"
+        end
+
+        [
+          https: [
+            ip: env_var_to_config!(:phoenix_listen_address).address,
+            port: port,
+            http_1_options: env_var_to_config!(:phoenix_http_protocol_options),
+            thousand_island_options: [
+              transport_options: [sni_fun: Portal.TLS.sni_fun(sni_hosts, nil)]
+            ]
+          ]
+        ]
+    end
+
+  config :portal,
+         PortalOps.Endpoint,
+         ops_https ++
+           [
+             http: [
+               ip: env_var_to_config!(:phoenix_listen_address).address,
+               port: env_var_to_config!(:phoenix_http_ops_port),
+               http_1_options: env_var_to_config!(:phoenix_http_protocol_options)
+             ],
+             # The address people reach, used in links such as sign-up review emails.
+             url: [
+               scheme: if(ops_https == [], do: "http", else: "https"),
+               host: env_var_to_config!(:ops_websocket_origin),
+               port: env_var_to_config!(:ops_websocket_port),
+               path: nil
+             ],
+             secret_key_base: env_var_to_config!(:ops_secret_key_base),
+             live_view: [
+               signing_salt: env_var_to_config!(:ops_live_view_signing_salt)
+             ],
+             check_origin: [
+               "//#{env_var_to_config!(:ops_websocket_origin)}:#{env_var_to_config!(:ops_websocket_port)}"
+             ]
+           ]
 
   ###############################
   ##### Third-party configs #####
@@ -669,7 +796,7 @@ if config_env() == :prod do
       ]
   end
 
-  if System.get_env("OTLP_ENDPOINT") do
+  if otlp_metrics_endpoint || otlp_traces_endpoint do
     config :opentelemetry,
       resource_detectors: [:otel_resource_env_var, :otel_resource_app_env],
       resource: %{
@@ -688,26 +815,13 @@ if config_env() == :prod do
           region: System.get_env("REGION")
         }
       }
+  end
 
+  if otlp_traces_endpoint do
     config :opentelemetry,
-      span_processor: :batch,
-      traces_exporter: :otlp
-
-    config :opentelemetry_exporter,
-      otlp_protocol: :http_protobuf,
-      otlp_traces_protocol: :http_protobuf,
-      otlp_endpoint: System.get_env("OTLP_ENDPOINT")
-
-    config :opentelemetry_experimental,
-      readers: [
-        %{
-          module: :otel_metric_reader,
-          config: %{
-            export_interval_ms: 30_000,
-            exporter:
-              {:otel_exporter_metrics_otlp, %{endpoints: [System.get_env("OTLP_ENDPOINT")]}}
-          }
-        }
+      processors: [
+        {:otel_batch_processor,
+         %{exporter: {Portal.OTLP.TracesExporter, %{endpoint: otlp_traces_endpoint, auth: otlp_auth}}}}
       ]
   end
 
@@ -731,21 +845,30 @@ if config_env() == :prod do
     endpoint: "https://bzr.openai.com/v1/events",
     req_opts: [receive_timeout: 5_000, retry: false]
 
+  config :portal, Portal.Turnstile,
+    site_key: env_var_to_config(:turnstile_site_key),
+    secret_key: env_var_to_config(:turnstile_secret_key),
+    endpoint: "https://challenges.cloudflare.com/turnstile/v0/siteverify",
+    req_opts: [receive_timeout: 5_000, connect_options: [timeout: 3_000], retry: false]
+
   config :portal, Portal.Mailer.PostureProviderInterestEmail,
     recipient: env_var_to_config!(:posture_provider_interest_email_recipient)
 
-  config :portal, Portal.Mailer.FeedbackEmail,
+  config :portal, Portal.Mailer.InternalEmail,
     recipient: env_var_to_config!(:feedback_email_recipient)
+
+  config :portal, Portal.Workers.SignUpReviewRequest,
+    approvers: env_var_to_config!(:sign_up_review_approvers)
 
   config :portal, Portal.Workers.SignUpFollowUp,
     from_email: env_var_to_config(:sign_up_follow_up_from_email),
     bcc_email: env_var_to_config(:sign_up_follow_up_bcc_email)
 
-  posthog_project_api_key = env_var_to_config(:posthog_project_api_key)
-
   config :portal, Portal.Analytics.PostHog,
-    enabled: not is_nil(posthog_project_api_key),
-    project_api_key: posthog_project_api_key
+    enabled: posthog_enabled?,
+    host: posthog_host,
+    project_api_key: posthog_project_api_key,
+    web_external_url: web_external_url
 
   if telemetry_metrics_reporter = env_var_to_config!(:telemetry_metrics_reporter) do
     config :portal,
@@ -766,6 +889,11 @@ if config_env() == :prod do
            adapter: env_var_to_config!(:outbound_email_adapter),
            from_email: env_var_to_config!(:outbound_email_from)
          ] ++ env_var_to_config!(:outbound_email_adapter_opts)
+
+  config :portal,
+    yc_deal_webhook_secrets: env_var_to_config!(:yc_deal_webhook_secrets),
+    yc_deal_coupon_ids: env_var_to_config!(:yc_deal_coupon_ids),
+    yc_deal_mirror_url: env_var_to_config!(:yc_deal_mirror_url)
 
   config :portal,
          Portal.Mailer.Secondary,
@@ -792,6 +920,24 @@ if config_env() == :prod do
           end) do
     config :sentry,
       environment_name: environment_name,
-      dsn: env_var_to_config!(:sentry_dsn)
+      dsn: env_var_to_config!(:sentry_dsn),
+      tags: %{data_residency_region: env_var_to_config!(:data_residency_region)}
   end
 end
+
+readers =
+  if otlp_metrics_endpoint do
+    [
+      %{
+        module: :otel_metric_reader,
+        config: %{
+          export_interval_ms: 30_000,
+          exporter: {Portal.OTLP.MetricsExporter, %{endpoint: otlp_metrics_endpoint, auth: otlp_auth}}
+        }
+      }
+    ]
+  else
+    []
+  end
+
+config :opentelemetry_experimental, readers: readers

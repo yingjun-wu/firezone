@@ -14,20 +14,44 @@ defmodule PortalWeb.OIDCController do
   @invalid_json_error_message "Discovery document contains invalid JSON. Please verify the Discovery Document URI returns valid OpenID Connect configuration."
   @unverified_email_error "Your identity provider did not return email_verified=true for your account. Please verify your email with the identity provider or contact your administrator."
   @constant_execution_time Application.compile_env(:portal, :constant_execution_time, 3000)
-  @sign_up_provider_types ~w[google]
+  @pending_verification_timeout Application.compile_env(
+                                  :portal,
+                                  :pending_verification_timeout,
+                                  5_000
+                                )
+  @unbound_verification_error "Finish verification in the browser where you are signed in to Firezone, then try again."
+  @sign_up_provider_types ~w[google github]
+  @sign_in_provider_types ~w[google github okta entra oidc]
+  @sign_up_workspace_error "Signing up with a Google Workspace account needs a Workspace administrator. Sign in as an administrator and allow read-only access to your organization's domains."
+  @google_verification_error "Could not verify this Google account. For a Workspace account, sign in as an administrator and allow read-only access to your organization's domains."
 
   @spec sign_in(Plug.Conn.t(), map()) :: Plug.Conn.t()
-  def sign_in(conn, %{"account_id_or_slug" => account_id_or_slug} = params) do
-    account = Database.get_account_by_id_or_slug!(account_id_or_slug)
+  def sign_in(conn, %{"account_id_or_slug" => account_id_or_slug, "auth_provider_type" => type} = params)
+      when type in @sign_in_provider_types do
+    account = PortalWeb.Accounts.get_by_id_or_slug!(account_id_or_slug)
     provider = get_provider!(account, params)
     provider_redirect(conn, account, provider, params)
   end
 
+  def sign_in(conn, _params), do: PortalWeb.Error.handle(conn, {:error, :not_found})
+
   # Starts a sign-up round trip with an identity provider. The verified identity
   # is handed to the sign-up LiveView through the session; see PortalWeb.SignUp.
   @spec sign_up(Plug.Conn.t(), map()) :: Plug.Conn.t()
-  def sign_up(conn, %{"auth_provider_type" => provider_type})
+  def sign_up(conn, %{"auth_provider_type" => provider_type} = params)
       when provider_type in @sign_up_provider_types do
+    case Portal.Turnstile.verify(params["cf-turnstile-response"], conn.remote_ip) do
+      :ok ->
+        start_sign_up(conn, provider_type)
+
+      {:error, reason} ->
+        redirect_to_sign_up_with_error(conn, PortalWeb.Components.Turnstile.error_message(reason))
+    end
+  end
+
+  def sign_up(conn, _params), do: PortalWeb.Error.handle(conn, {:error, :not_found})
+
+  defp start_sign_up(conn, provider_type) do
     verification_type = sign_up_verification_type(provider_type)
     state_type = PortalWeb.OIDC.verification_state_type(verification_type)
 
@@ -50,13 +74,19 @@ defmodule PortalWeb.OIDCController do
     end
   end
 
-  def sign_up(conn, _params), do: PortalWeb.Error.handle(conn, {:error, :not_found})
-
   @spec callback(Plug.Conn.t(), map()) :: Plug.Conn.t()
-  def callback(conn, %{"state" => state, "code" => code}) do
-    case parse_callback_state(state) do
+  def callback(conn, %{"state" => state, "code" => code} = params) do
+    # RFC 9207 issuer of the authorization response; checked for GitHub and Google verification.
+    iss = params["iss"]
+
+    {conn, parsed_state} = parse_callback_state(conn, state)
+
+    case parsed_state do
+      :unbound_verification ->
+        handle_unbound_verification(conn)
+
       {:oidc_verification, lv_pid_string} ->
-        handle_oidc_verification(conn, code, lv_pid_string)
+        handle_oidc_verification(conn, code, iss, lv_pid_string)
 
       {:entra_tenant_proof,
        verification_type,
@@ -73,6 +103,9 @@ defmodule PortalWeb.OIDCController do
           expected_tenant_id
         )
 
+      {:google_auth_provider, lv_pid_string, verification_ref} ->
+        handle_google_auth_provider_verification(conn, code, iss, lv_pid_string, verification_ref)
+
       {:google_directory_sync, lv_pid_string, verification_ref} ->
         handle_google_directory_sync_verification(
           conn,
@@ -82,26 +115,55 @@ defmodule PortalWeb.OIDCController do
         )
 
       {:sign_up, provider_type} ->
-        handle_sign_up_callback(conn, code, state, provider_type)
+        handle_sign_up_callback(conn, code, iss, state, provider_type)
 
       _ ->
-        handle_authentication_callback(conn, state, code)
+        handle_authentication_callback(conn, state, code, iss)
     end
   end
 
   def callback(conn, %{"state" => state, "error" => _error} = params) do
-    case parse_callback_state(state) do
+    {conn, parsed_state} = parse_callback_state(conn, state)
+
+    case parsed_state do
+      :unbound_verification ->
+        handle_unbound_verification(conn)
+
       {:entra_auth_provider, lv_pid_string, verification_ref} ->
-        handle_entra_admin_consent_error(conn, params, lv_pid_string, verification_ref)
+        handle_entra_admin_consent_error(
+          conn,
+          params,
+          "entra-auth-provider",
+          lv_pid_string,
+          verification_ref
+        )
 
       {:entra_directory_sync, lv_pid_string, verification_ref} ->
-        handle_entra_admin_consent_error(conn, params, lv_pid_string, verification_ref)
+        handle_entra_admin_consent_error(
+          conn,
+          params,
+          "entra-directory-sync",
+          lv_pid_string,
+          verification_ref
+        )
 
       {:intune_posture_provider, lv_pid_string, verification_ref} ->
-        handle_entra_admin_consent_error(conn, params, lv_pid_string, verification_ref)
+        handle_entra_admin_consent_error(
+          conn,
+          params,
+          "intune-posture-provider",
+          lv_pid_string,
+          verification_ref
+        )
 
       {:defender_posture_provider, lv_pid_string, verification_ref} ->
-        handle_entra_admin_consent_error(conn, params, lv_pid_string, verification_ref)
+        handle_entra_admin_consent_error(
+          conn,
+          params,
+          "defender-posture-provider",
+          lv_pid_string,
+          verification_ref
+        )
 
       {:entra_tenant_proof,
        verification_type,
@@ -118,6 +180,10 @@ defmodule PortalWeb.OIDCController do
           expected_tenant_id,
           silent?
         )
+
+      {:google_auth_provider, lv_pid_string, verification_ref} ->
+        google_auth_provider_result(conn, lv_pid_string, verification_ref,
+          {:error, :google_workspace_verification_failed})
 
       {:google_directory_sync, lv_pid_string, verification_ref} ->
         handle_google_directory_sync_authorization_error(
@@ -136,7 +202,12 @@ defmodule PortalWeb.OIDCController do
   end
 
   def callback(conn, %{"state" => state, "admin_consent" => "True"} = params) do
-    case parse_callback_state(state) do
+    {conn, parsed_state} = parse_callback_state(conn, state)
+
+    case parsed_state do
+      :unbound_verification ->
+        handle_unbound_verification(conn)
+
       {:entra_auth_provider, lv_pid_string, verification_ref} ->
         handle_entra_admin_consent(
           conn,
@@ -185,7 +256,7 @@ defmodule PortalWeb.OIDCController do
   end
 
   @spec verify_identity(Plug.Conn.t(), map()) :: Plug.Conn.t()
-  def verify_identity(conn, %{"secret" => entered_code} = params) do
+  def verify_identity(conn, %{"secret" => entered_code} = params) when is_binary(entered_code) do
     result =
       Portal.Timing.execute_with_constant_time(
         fn -> do_verify_identity(conn, params, String.downcase(entered_code)) end,
@@ -200,10 +271,10 @@ defmodule PortalWeb.OIDCController do
     handle_error(conn, {:error, :invalid_callback_params})
   end
 
-  defp handle_authentication_callback(conn, state, code) do
+  defp handle_authentication_callback(conn, state, code, iss) do
     case load_auth_context(conn, state) do
       {:ok, auth_context} ->
-        run_authentication_flow(auth_context, code)
+        run_authentication_flow(auth_context, code, iss)
 
       error ->
         handle_error(conn, error)
@@ -217,7 +288,7 @@ defmodule PortalWeb.OIDCController do
       conn = put_oidc_error_context(conn, cookie)
       params = cookie.params || %{}
       context_type = context_type(params)
-      account = Database.get_account_by_id_or_slug!(cookie.account_id)
+      account = PortalWeb.Accounts.get_by_id_or_slug!(cookie.account_id)
       provider = get_provider!(account, cookie)
 
       {:ok,
@@ -246,7 +317,7 @@ defmodule PortalWeb.OIDCController do
 
   defp verify_state(_cookie_state, _callback_state), do: {:error, :state_mismatch}
 
-  defp run_authentication_flow(auth_context, code) do
+  defp run_authentication_flow(auth_context, code, iss) do
     %{
       conn: conn,
       verifier: verifier,
@@ -257,13 +328,28 @@ defmodule PortalWeb.OIDCController do
 
     with :ok <- Portal.AuthProvider.validate_context(provider, context_type),
          :ok <- ensure_client_sign_in_allowed(account, context_type),
-         {:ok, tokens} <- PortalWeb.OIDC.exchange_code(provider, code, verifier),
-         {:ok, claims} <- PortalWeb.OIDC.verify_token(provider, tokens["id_token"], verifier),
-         userinfo = fetch_userinfo(provider, tokens["access_token"]),
+         {:ok, claims, userinfo, tokens} <- fetch_claims(provider, code, verifier, iss),
          {:ok, identity_result} <- resolve_identity(account, provider, claims, userinfo) do
       finish_resolved_identity(auth_context, identity_result, tokens)
     else
       error -> handle_error(conn, error)
+    end
+  end
+
+  # GitHub has no ID token; its claims are built from the GitHub API instead.
+  defp fetch_claims(%Portal.GitHub.AuthProvider{} = provider, code, verifier, iss) do
+    {:ok, config} = PortalWeb.OIDC.config_for_provider(provider)
+
+    with {:ok, claims, {:ok, userinfo}} <-
+           PortalWeb.GitHub.verify_callback(config, code, verifier, iss) do
+      {:ok, claims, userinfo, %{}}
+    end
+  end
+
+  defp fetch_claims(provider, code, verifier, _iss) do
+    with {:ok, tokens} <- PortalWeb.OIDC.exchange_code(provider, code, verifier),
+         {:ok, claims} <- PortalWeb.OIDC.verify_token(provider, tokens["id_token"], verifier) do
+      {:ok, claims, fetch_userinfo(provider, tokens["access_token"]), tokens}
     end
   end
 
@@ -279,8 +365,11 @@ defmodule PortalWeb.OIDCController do
          tokens
        ) do
     with :ok <- check_admin(identity, context_type),
+         :ok <- ensure_client_seat_available(account, identity.actor, context_type),
          {:ok, session_or_token} <-
            create_session_or_token(conn, identity, provider, params) do
+      :ok = Portal.Avatars.Picture.enqueue(identity)
+      conn = Cookie.LastUsedProvider.put(conn, provider.id)
       signed_in(conn, context_type, account, identity, session_or_token, provider, tokens, params)
     else
       error -> handle_error(conn, error)
@@ -299,6 +388,7 @@ defmodule PortalWeb.OIDCController do
          _tokens
        ) do
     with :ok <- check_actor(actor, context_type),
+         :ok <- ensure_client_seat_available(account, actor, context_type),
          {:ok, conn} <-
            start_owner_verification(conn, account, provider, actor, identity_profile, params) do
       conn
@@ -340,7 +430,7 @@ defmodule PortalWeb.OIDCController do
 
     error = authorization_error_message(reason)
     log_sign_in_redirect_error(account.id, error)
-    path = error_path_for_context(account, params, error)
+    path = error_path_for_context(account, params)
 
     conn
     |> put_flash(:error, error)
@@ -432,6 +522,7 @@ defmodule PortalWeb.OIDCController do
   end
 
   defp resolve_identity(account, provider, claims, userinfo) do
+    claims = maybe_select_actor_email(account, provider, claims)
     email_claim = Map.get(provider, :email_claim)
 
     with {:ok, identity_profile} <-
@@ -439,6 +530,22 @@ defmodule PortalWeb.OIDCController do
       resolve_identity(account, provider, identity_profile)
     end
   end
+
+  # A GitHub user can have several verified addresses, and the primary one is
+  # often personal. Link with the verified address that belongs to an actor in
+  # this account, falling back to the primary address.
+  defp maybe_select_actor_email(
+         account,
+         %Portal.GitHub.AuthProvider{},
+         %{"verified_emails" => [_ | _] = verified_emails} = claims
+       ) do
+    case Database.fetch_active_actor_email(account.id, claims["iss"], claims["sub"], verified_emails) do
+      {:ok, email} -> Map.merge(claims, %{"email" => email, "email_verified" => true})
+      {:error, :not_found} -> claims
+    end
+  end
+
+  defp maybe_select_actor_email(_account, _provider, claims), do: claims
 
   defp resolve_identity(account, provider, identity_profile) do
     case email_verification_method(provider) do
@@ -487,11 +594,28 @@ defmodule PortalWeb.OIDCController do
   end
 
   # Google and Okta consistently return email_verified=true, so we enforce the claim
-  # to surface any misbehavior. Entra does not set email_verified, so we cannot check it.
+  # to surface any misbehavior. Entra does not set email_verified. A UPN can only use a
+  # domain verified in the token's tenant, which the tenant check pins to the customer,
+  # so it is trusted as is. B2B guests and their home tenants control the email and
+  # preferred_username claims, so linking by those requires proof.
   # Generic OIDC providers send it inconsistently, so we let the admin choose via
   # email_verification_method (none/claim/proof).
+  # GitHub never re-checks an address after verifying it once, and the customer does
+  # not control the GitHub account, so a stale or recycled email would otherwise link
+  # to whoever holds that address in Firezone today. Proof (the default) requires a
+  # code sent to the actor's email on the first link. The admin who signed up with
+  # GitHub is linked at sign-up, so they match by GitHub user ID and never see it.
+  # GitHub's "none" still requires a GitHub-verified email: anyone can add an
+  # unverified address to a GitHub account, so trusting one would allow takeover.
   defp email_verification_method(%Portal.Google.AuthProvider{}), do: :claim
+
+  defp email_verification_method(%Portal.GitHub.AuthProvider{email_verification_method: :none}),
+    do: :claim
+
+  defp email_verification_method(%Portal.GitHub.AuthProvider{}), do: :proof
   defp email_verification_method(%Portal.Okta.AuthProvider{}), do: :claim
+  defp email_verification_method(%Portal.Entra.AuthProvider{email_claim: "upn"}), do: :none
+  defp email_verification_method(%Portal.Entra.AuthProvider{}), do: :proof
 
   defp email_verification_method(%Portal.OIDC.AuthProvider{email_verification_method: method}),
     do: method
@@ -630,9 +754,9 @@ defmodule PortalWeb.OIDCController do
   defp load_pending_identity_context(conn, params) do
     with %Cookie.PendingIdentity{} = cookie <-
            Cookie.PendingIdentity.fetch(conn, params["pending_identity_id"]),
-         {:ok, account} <- Database.fetch_account_by_id_or_slug(params["account_id_or_slug"]),
+         {:ok, account} <- PortalWeb.Accounts.fetch_by_id_or_slug(params["account_id_or_slug"]),
          {:ok, provider} <-
-           Database.fetch_provider(account.id, "oidc", params["auth_provider_id"]) do
+           Database.fetch_proof_provider(account.id, params["auth_provider_id"]) do
       sign_in_params = sanitize(cookie.params)
       conn = put_pending_identity_error_context(conn, account, provider.id, sign_in_params)
 
@@ -680,7 +804,10 @@ defmodule PortalWeb.OIDCController do
              entered_code
            ),
          :ok <- check_admin(identity, context_type),
+         :ok <- ensure_client_seat_available(account, identity.actor, context_type),
          {:ok, session_or_token} <- create_session_or_token(conn, identity, provider, params) do
+      :ok = Portal.Avatars.Picture.enqueue(identity)
+
       {:ok,
        %{
          conn: conn,
@@ -699,7 +826,11 @@ defmodule PortalWeb.OIDCController do
   end
 
   defp handle_verify_identity_result(_conn, {:ok, result}, _params) do
-    conn = Cookie.PendingIdentity.delete_all(result.conn, result.pending_identity_ids)
+    conn =
+      result.conn
+      |> Cookie.PendingIdentity.delete_all(result.pending_identity_ids)
+      |> Cookie.LastUsedProvider.put(result.provider.id)
+
     :ok = Portal.Mailer.RateLimiter.reset_rate_limit({:oidc_identity_verification, result.email})
 
     signed_in(
@@ -780,6 +911,17 @@ defmodule PortalWeb.OIDCController do
 
   defp ensure_client_sign_in_allowed(_account, _context_type), do: :ok
 
+  defp ensure_client_seat_available(account, actor, context_type)
+       when context_type in [:gui_client, :headless_client] do
+    if Portal.Billing.client_seat_restricted?(account, actor.id) do
+      {:error, :client_sign_in_restricted}
+    else
+      :ok
+    end
+  end
+
+  defp ensure_client_seat_available(_account, _actor, _context_type), do: :ok
+
   defp create_session_or_token(conn, identity, provider, params) do
     type = context_type(params)
     context = authentication_context(conn, type)
@@ -805,24 +947,26 @@ defmodule PortalWeb.OIDCController do
         )
 
       :gui_client ->
-        create_client_token(identity, provider, expires_at, params["nonce"])
+        identity
+        |> client_token_attrs(provider, expires_at)
+        |> Map.merge(%{secret_nonce: params["nonce"], nonce_hash: params["nonce_hash"]})
+        |> Portal.Authentication.create_gui_client_token()
 
       :headless_client ->
-        create_client_token(identity, provider, expires_at, "")
+        identity
+        |> client_token_attrs(provider, expires_at)
+        |> Map.put(:secret_nonce, "")
+        |> Portal.Authentication.create_interactive_client_token()
     end
   end
 
-  defp create_client_token(identity, provider, expires_at, nonce) do
-    attrs = %{
-      secret_nonce: nonce,
+  defp client_token_attrs(identity, provider, expires_at) do
+    %{
       account_id: identity.account_id,
       actor_id: identity.actor_id,
       auth_provider_id: provider.id,
-      identity_id: identity.id,
       expires_at: expires_at
     }
-
-    Portal.Authentication.create_interactive_client_token(attrs)
   end
 
   defp session_lifetime_secs(provider, schema, type)
@@ -867,7 +1011,7 @@ defmodule PortalWeb.OIDCController do
       identity.actor.name,
       identity.email,
       token,
-      params["state"]
+      params
     )
   end
 
@@ -1013,19 +1157,22 @@ defmodule PortalWeb.OIDCController do
     })
   end
 
-  defp handle_sign_up_callback(conn, code, state, provider_type) do
+  defp handle_sign_up_callback(conn, code, iss, state, provider_type) do
     verification_type = sign_up_verification_type(provider_type)
 
     with {:ok, cookie} <- fetch_sign_up_cookie(conn),
          :ok <- verify_state(cookie.state, state),
          {:ok, %{config: config}} <- PortalWeb.OIDC.setup_verification(verification_type, []),
-         {:ok, claims, userinfo_result} <-
-           PortalWeb.OIDC.verify_callback(config, code, cookie.verifier),
+         {:ok, %{claims: claims, userinfo: userinfo_result, domains: domains}} <-
+           verify_sign_up_callback(provider_type, config, code, cookie.verifier, iss),
          {:ok, profile} <- IdentityProfile.build(claims, userinfo(userinfo_result), nil),
          :ok <- enforce_verified_email(profile) do
       conn
       |> Cookie.SignUpState.delete()
-      |> put_session(PortalWeb.SignUp.session_key(), PortalWeb.SignUp.session_identity(profile))
+      |> put_session(
+        PortalWeb.SignUp.session_key(),
+        PortalWeb.SignUp.session_identity(profile, provider_type, List.first(domains || []))
+      )
       |> redirect(to: ~p"/sign_up/#{provider_type}")
     else
       {:error, reason} ->
@@ -1037,9 +1184,22 @@ defmodule PortalWeb.OIDCController do
     end
   end
 
+  # Domain policy comes from the signed ID token and the Admin SDK, never from
+  # userinfo or the sign-up form.
+  defp verify_sign_up_callback("google", config, code, verifier, iss),
+    do: PortalWeb.OIDC.verify_google_sign_up_callback(config, code, verifier, iss: iss)
+
+  defp verify_sign_up_callback(_provider_type, config, code, verifier, iss) do
+    with {:ok, claims, userinfo_result} <-
+           PortalWeb.OIDC.verify_callback(config, code, verifier, iss: iss) do
+      {:ok, %{claims: claims, userinfo: userinfo_result, domains: nil}}
+    end
+  end
+
   defp sign_up_verification_type(provider_type), do: "#{provider_type}_sign_up"
 
   defp sign_up_provider_name("google"), do: "Google"
+  defp sign_up_provider_name("github"), do: "GitHub"
 
   defp fetch_sign_up_cookie(conn) do
     case Cookie.SignUpState.fetch(conn) do
@@ -1102,6 +1262,9 @@ defmodule PortalWeb.OIDCController do
     "#{name} did not confirm your email address. Please verify it with #{name} and try again."
   end
 
+  defp sign_up_error_message("google", :google_workspace_verification_failed),
+    do: @sign_up_workspace_error
+
   defp sign_up_error_message(provider_type, %Ecto.Changeset{}) do
     "#{sign_up_provider_name(provider_type)} returned invalid profile data. " <>
       "Please try again or sign up with email."
@@ -1109,15 +1272,43 @@ defmodule PortalWeb.OIDCController do
 
   defp sign_up_error_message(_provider_type, reason), do: verification_error_message(reason)
 
-  defp handle_oidc_verification(conn, code, lv_pid_string) do
+  defp handle_oidc_verification(conn, code, iss, lv_pid_string) do
     result =
       lv_pid_string
       |> PortalWeb.OIDC.deserialize_pid()
       |> request_pending_verification()
-      |> verify_oidc_callback(code, lv_pid_string)
+      |> verify_oidc_callback(code, iss, lv_pid_string)
 
-    token = Phoenix.Token.sign(PortalWeb.Endpoint, "oidc-verification-result", result)
-    redirect(conn, to: ~p"/verification/oidc?result=#{token}")
+    redirect_with_oidc_verification_result(conn, result)
+  end
+
+  defp handle_google_auth_provider_verification(conn, code, iss, lv_pid_string, verification_ref) do
+    result =
+      with {:ok, %{config: config, verifier: verifier}} <-
+             lv_pid_string
+             |> PortalWeb.OIDC.deserialize_pid()
+             |> request_pending_verification(verification_ref) do
+        PortalWeb.OIDC.verify_google_callback(config, code, verifier, iss: iss)
+      end
+
+    google_auth_provider_result(conn, lv_pid_string, verification_ref, result)
+  end
+
+  defp google_auth_provider_result(conn, lv_pid_string, verification_ref, result) do
+    result =
+      case result do
+        {:ok, identity} -> Map.put(identity, :ok, true)
+        {:error, _reason} -> %{ok: false, error: @google_verification_error}
+      end
+
+    result =
+      Map.merge(result, %{
+        type: "google-auth-provider",
+        lv_pid: lv_pid_string,
+        verification_ref: verification_ref
+      })
+
+    redirect_with_oidc_verification_result(conn, result)
   end
 
   defp handle_google_directory_sync_verification(
@@ -1327,7 +1518,16 @@ defmodule PortalWeb.OIDCController do
   defp google_directory_sync_api_error(status, body),
     do: token_exchange_error_message(status, body)
 
+  defp handle_unbound_verification(conn) do
+    redirect_with_oidc_verification_result(conn, %{
+      ok: false,
+      error: @unbound_verification_error,
+      lv_pid: nil
+    })
+  end
+
   defp redirect_with_oidc_verification_result(conn, result) do
+    result = Map.put(result, :session, conn.assigns[:verification_session])
     token = Phoenix.Token.sign(PortalWeb.Endpoint, "oidc-verification-result", result)
     redirect(conn, to: ~p"/verification/oidc?result=#{token}")
   end
@@ -1453,7 +1653,8 @@ defmodule PortalWeb.OIDCController do
         %{
           silent: silent?,
           tenant_id: tenant_id,
-          verification_ref: verification_ref
+          verification_ref: verification_ref,
+          session: conn.assigns.verification_session
         }
       )
 
@@ -1581,7 +1782,46 @@ defmodule PortalWeb.OIDCController do
     redirect_with_entra_verification_result(conn, result)
   end
 
-  defp handle_entra_admin_consent_error(conn, params, lv_pid_string, verification_ref) do
+  defp handle_entra_admin_consent_error(
+         conn,
+         %{"error_description" => description} = params,
+         verification_type,
+         lv_pid_string,
+         verification_ref
+       ) do
+    with {:ok, tenant_id} <- PortalWeb.OIDC.entra_service_principal_exists_tenant(description),
+         {:ok, %{config: config, verifier: verifier}} <-
+           lv_pid_string
+           |> PortalWeb.OIDC.deserialize_pid()
+           |> peek_pending_verification(verification_ref) do
+      redirect_to_entra_tenant_proof(
+        conn,
+        config,
+        verifier,
+        tenant_id,
+        lv_pid_string,
+        verification_ref,
+        verification_type,
+        true
+      )
+    else
+      _ ->
+        handle_entra_verification_error(
+          conn,
+          entra_authorization_error_message(params),
+          lv_pid_string,
+          verification_ref
+        )
+    end
+  end
+
+  defp handle_entra_admin_consent_error(
+         conn,
+         params,
+         _verification_type,
+         lv_pid_string,
+         verification_ref
+       ) do
     handle_entra_verification_error(
       conn,
       entra_authorization_error_message(params),
@@ -1613,6 +1853,7 @@ defmodule PortalWeb.OIDCController do
   end
 
   defp redirect_with_entra_verification_result(conn, result) do
+    result = Map.put(result, :session, conn.assigns[:verification_session])
     token = Phoenix.Token.sign(PortalWeb.Endpoint, "entra-verification-result", result)
     redirect(conn, to: ~p"/verification/entra?result=#{token}")
   end
@@ -1620,9 +1861,11 @@ defmodule PortalWeb.OIDCController do
   defp verify_oidc_callback(
          {:ok, %{config: config, verifier: verifier} = pending},
          code,
+         iss,
          lv_pid_string
        ) do
-    with {:ok, claims, userinfo_result} <- PortalWeb.OIDC.verify_callback(config, code, verifier),
+    with {:ok, claims, userinfo_result} <-
+           PortalWeb.OIDC.verify_callback(config, code, verifier, iss: iss),
          :ok <- verify_email_verified_claim(pending, claims, userinfo_result) do
       %{
         ok: true,
@@ -1642,7 +1885,7 @@ defmodule PortalWeb.OIDCController do
     end
   end
 
-  defp verify_oidc_callback({:error, reason}, _code, lv_pid_string) do
+  defp verify_oidc_callback({:error, reason}, _code, _iss, lv_pid_string) do
     %{ok: false, error: pending_verification_error_message(reason), lv_pid: lv_pid_string}
   end
 
@@ -1684,7 +1927,7 @@ defmodule PortalWeb.OIDCController do
       {:pending_verification, pending} when is_map(pending) -> {:ok, pending}
       {:pending_verification, _} -> {:error, :not_found}
     after
-      5_000 -> {:error, :timeout}
+      @pending_verification_timeout -> {:error, :timeout}
     end
   end
 
@@ -1700,7 +1943,7 @@ defmodule PortalWeb.OIDCController do
       {:pending_verification, _} ->
         {:error, :not_found}
     after
-      5_000 -> {:error, :timeout}
+      @pending_verification_timeout -> {:error, :timeout}
     end
   end
 
@@ -1716,7 +1959,7 @@ defmodule PortalWeb.OIDCController do
       {:pending_verification, _} ->
         {:error, :not_found}
     after
-      5_000 -> {:error, :timeout}
+      @pending_verification_timeout -> {:error, :timeout}
     end
   end
 
@@ -1763,17 +2006,38 @@ defmodule PortalWeb.OIDCController do
     "Verification failed. Please try again."
   end
 
-  defp parse_callback_state(state) do
+  # Settings verifications carry the LiveView pid. They finish only in a browser
+  # that holds the portal session that started them.
+  defp parse_callback_state(conn, state) do
     case PortalWeb.OIDC.verify_verification_state(state) do
-      {:ok, verified_state} -> parse_verified_callback_state(verified_state)
-      _ -> :authentication
+      {:ok, %{lv_pid: lv_pid} = verified_state} when not is_nil(lv_pid) ->
+        session = verified_state[:session]
+
+        if PortalWeb.OIDC.verification_session_matches?(conn, session) do
+          {assign(conn, :verification_session, session),
+           parse_verified_callback_state(verified_state)}
+        else
+          {conn, :unbound_verification}
+        end
+
+      {:ok, verified_state} ->
+        {conn, parse_verified_callback_state(verified_state)}
+
+      _ ->
+        {conn, :authentication}
     end
   end
 
   defp parse_verified_callback_state(%{type: "oidc-auth-provider", lv_pid: lv_pid}),
     do: {:oidc_verification, lv_pid}
 
+  defp parse_verified_callback_state(%{type: "google-auth-provider", lv_pid: lv_pid,
+                                      verification_ref: verification_ref})
+       when is_binary(verification_ref),
+       do: {:google_auth_provider, lv_pid, verification_ref}
+
   defp parse_verified_callback_state(%{type: "google-sign-up"}), do: {:sign_up, "google"}
+  defp parse_verified_callback_state(%{type: "github-sign-up"}), do: {:sign_up, "github"}
 
   defp parse_verified_callback_state(%{
          type: "entra-auth-provider",
@@ -1912,7 +2176,7 @@ defmodule PortalWeb.OIDCController do
   defp redirect_with_error_context(conn, error) do
     {account_id, account_slug, original_params} = fetch_error_context(conn)
     log_sign_in_redirect_error(account_id, error)
-    redirect_for_error(conn, error, error_path_for_context(account_slug, original_params, error))
+    redirect_for_error(conn, error, error_path_for_context(account_slug, original_params))
   end
 
   defp log_sign_in_redirect_error(nil, _error), do: :ok
@@ -1927,22 +2191,16 @@ defmodule PortalWeb.OIDCController do
   defp error_path("", _params), do: ~p"/sign_in"
   defp error_path(account, params), do: ~p"/#{account}/sign_in?#{sanitize(params)}"
 
-  defp error_path_for_context(account, params, error) do
+  defp error_path_for_context(account, params) do
     if client_context?(params) and account != "" do
-      ~p"/#{account}/sign_in/client_auth_error?#{client_error_params(params, error)}"
+      ~p"/#{account}/sign_in/client_auth_error?#{sanitize(params)}"
     else
       error_path(account, params)
     end
   end
 
-  defp client_error_params(params, error) do
-    params
-    |> sanitize()
-    |> Map.put("error", error)
-  end
-
   defp sanitize(params) do
-    Map.take(params, ["as", "redirect_to", "state", "nonce"])
+    Map.take(params, ["as", "redirect_to", "state", "nonce", "nonce_hash", "callback"])
   end
 
   defp verification_params(pending_identity_id, params) do
@@ -1960,7 +2218,6 @@ defmodule PortalWeb.OIDCController do
     import Ecto.Query
     import Ecto.Changeset
     alias Portal.{Safe, AuthProvider, ExternalIdentity, PendingIdentity, OneTimePasscode}
-    alias Portal.Account
 
     @otp_expiration_seconds 15 * 60
 
@@ -1978,30 +2235,6 @@ defmodule PortalWeb.OIDCController do
     ]a
 
     @pending_identity_profile_fields @profile_fields -- [:firezone_avatar_url]
-
-    def get_account_by_id_or_slug!(id_or_slug) do
-      query =
-        if Portal.Repo.valid_uuid?(id_or_slug),
-          do: from(a in Account, where: a.id == ^id_or_slug or a.slug == ^id_or_slug),
-          else: from(a in Account, where: a.slug == ^id_or_slug)
-
-      query |> Safe.unscoped() |> Safe.one!()
-    end
-
-    def fetch_account_by_id_or_slug(id_or_slug) do
-      query =
-        if Portal.Repo.valid_uuid?(id_or_slug),
-          do: from(a in Account, where: a.id == ^id_or_slug or a.slug == ^id_or_slug),
-          else: from(a in Account, where: a.slug == ^id_or_slug)
-
-      query
-      |> Safe.unscoped()
-      |> Safe.one()
-      |> case do
-        nil -> {:error, :not_found}
-        account -> {:ok, account}
-      end
-    end
 
     def get_provider!(account_id, type, id) do
       schema = AuthProvider.module!(type)
@@ -2024,6 +2257,21 @@ defmodule PortalWeb.OIDCController do
       |> case do
         nil -> {:error, :not_found}
         provider -> {:ok, provider}
+      end
+    end
+
+    # Only providers that can require proof of email ownership have pending identities.
+    def fetch_proof_provider(account_id, id) do
+      with {:ok, id} <- Ecto.UUID.cast(id),
+           %AuthProvider{type: type} <-
+             from(p in AuthProvider,
+               where: p.account_id == ^account_id and p.id == ^id and p.type in [:oidc, :github, :entra]
+             )
+             |> Safe.unscoped()
+             |> Safe.one() do
+        fetch_provider(account_id, Atom.to_string(type), id)
+      else
+        _ -> {:error, :not_found}
       end
     end
 
@@ -2061,6 +2309,32 @@ defmodule PortalWeb.OIDCController do
       |> case do
         nil -> {:error, :actor_not_found}
         actor -> {:ok, actor}
+      end
+    end
+
+    # Prefers the actor already linked to this identity, so a user whose
+    # addresses match several actors keeps signing in as the same one.
+    def fetch_active_actor_email(account_id, issuer, idp_id, emails) do
+      emails = Enum.map(emails, &(&1 |> trim_email() |> String.downcase()))
+
+      from(actor in Portal.Actor,
+        left_join: identity in ExternalIdentity,
+        on:
+          identity.account_id == actor.account_id and identity.actor_id == actor.id and
+            identity.issuer == ^issuer and identity.idp_id == ^idp_id,
+        where: actor.account_id == ^account_id,
+        where: actor.type in [:account_admin_user, :account_user],
+        where: actor.is_disabled == false,
+        where: fragment("lower(?)", actor.email) in ^emails,
+        order_by: [desc: not is_nil(identity.id), asc: actor.inserted_at],
+        select: actor.email,
+        limit: 1
+      )
+      |> Safe.unscoped()
+      |> Safe.one()
+      |> case do
+        nil -> {:error, :not_found}
+        email -> {:ok, email}
       end
     end
 

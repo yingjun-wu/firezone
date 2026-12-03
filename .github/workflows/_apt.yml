@@ -7,6 +7,7 @@ on:
 concurrency:
   group: "create-apt-repository" # Unique group name to force only a single job at a time.
   cancel-in-progress: false
+  queue: max
 
 permissions:
   contents: read
@@ -40,3 +41,4 @@ jobs:
         env:
           AZURE_STORAGE_ACCOUNT: firezoneartifacts
           GPG_KEY_ID: ${{ steps.setup-gpg.outputs.key_id }}
+          GPG_KEY_EXPIRY: "2031-10-24"

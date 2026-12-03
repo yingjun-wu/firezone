@@ -5,6 +5,7 @@ defmodule PortalWeb.Router do
     plug :accepts, ["html", "xml"]
     plug :fetch_session
     plug PortalWeb.WebsiteAttribution
+    plug PortalWeb.Cookie.SignUpBrowser
     plug :protect_from_forgery
     plug :fetch_live_flash
     plug :put_root_layout, html: {PortalWeb.Layouts, :root}
@@ -43,11 +44,33 @@ defmodule PortalWeb.Router do
   scope "/", PortalWeb do
     pipe_through :public
 
-    get "/", HomeController, :home
     get "/getting_started", HomeController, :getting_started
-    get "/sign_in", HomeController, :sign_in_chooser
+    get "/find_account", HomeController, :find_account
     post "/sign_in", HomeController, :redirect_to_sign_in
+    post "/sign_in/recent_accounts/:account_id/remove", HomeController, :remove_recent_account
+    get "/sign_in/client_callback", SignInController, :client_callback
     post "/", HomeController, :redirect_to_sign_in
+  end
+
+  pipeline :recent_accounts do
+    plug PortalWeb.Plugs.PruneRecentAccounts
+  end
+
+  scope "/", PortalWeb do
+    pipe_through [:public, :recent_accounts]
+
+    # Prunes the cookie first, so a browser whose recent accounts were all deleted counts as new.
+    get "/", HomeController, :home
+
+    live_session :public_sign_in,
+      session: {PortalWeb.SignInChooser, :live_session, []},
+      on_mount: [
+        PortalWeb.LiveHooks.PutDynamicRepo,
+        PortalWeb.LiveHooks.AllowEctoSandbox,
+        PortalWeb.LiveHooks.SetCurrentUri
+      ] do
+      live "/sign_in", SignInChooser
+    end
   end
 
   if Mix.env() in [:dev, :test] do
@@ -74,20 +97,25 @@ defmodule PortalWeb.Router do
     pipe_through :public
 
     live_session :public_sign_up,
+      session: {PortalWeb.Cookie.SignUpBrowser, :live_session, []},
       on_mount: [
         PortalWeb.LiveHooks.PutDynamicRepo,
-        PortalWeb.LiveHooks.AllowEctoSandbox
+        PortalWeb.LiveHooks.AllowEctoSandbox,
+        PortalWeb.LiveHooks.SetCurrentUri
       ] do
       live "/sign_up", SignUp, :choose
-      live "/sign_up/email", SignUp, :fill_form
+      live "/sign_up/email", SignUp, :email
       live "/sign_up/google", SignUp, :google
-      live "/verify_sign_up", SignUp, :verify
-      live "/find_account", FindAccount
+      live "/sign_up/github", SignUp, :github
+      live "/sign_up/pending", SignUp, :pending
+      live "/sign_up/different_browser", SignUp, :different_browser
       # Maintained from the LaunchHN - show SignUp form
       live "/try", SignUp, :choose
     end
 
     post "/sign_up/:auth_provider_type", OIDCController, :sign_up
+    get "/verify_sign_up", SignUpController, :verify
+    post "/sign_up/:provider/complete", SignUpController, :complete_identity
   end
 
   # Machine to machine, so no CSRF protection and no session: the client
@@ -166,6 +194,7 @@ defmodule PortalWeb.Router do
     post "/sign_in/userpass/:auth_provider_id", UserpassController, :sign_in
 
     live_session :redirect_if_user_is_authenticated,
+      session: {PortalWeb.SignIn, :live_session, []},
       on_mount: [
         PortalWeb.LiveHooks.PutDynamicRepo,
         PortalWeb.LiveHooks.AllowEctoSandbox,
@@ -227,6 +256,20 @@ defmodule PortalWeb.Router do
     post "/sign_out", SignOutController, :sign_out
   end
 
+  # Reached from the link in a notification email, so it works without signing in.
+  scope "/:account_id_or_slug", PortalWeb do
+    pipe_through :public
+
+    live_session :unsubscribe,
+      on_mount: [
+        PortalWeb.LiveHooks.PutDynamicRepo,
+        PortalWeb.LiveHooks.AllowEctoSandbox,
+        PortalWeb.LiveHooks.FetchAccount
+      ] do
+      live "/unsubscribe/:token", Unsubscribe
+    end
+  end
+
   # Approving an app runs on a session of its own, but it is still a portal
   # session, so the same actors reach it: account admins. The token it leads to
   # can only ever do what the person approving it can already do.
@@ -260,6 +303,8 @@ defmodule PortalWeb.Router do
       PortalWeb.Plugs.EnsureAuthenticated,
       PortalWeb.Plugs.EnsureAdmin
     ]
+
+    get "/avatars/:id", AvatarController, :show
 
     live_session :ensure_authenticated,
       on_mount: [
@@ -327,10 +372,8 @@ defmodule PortalWeb.Router do
       scope "/settings", Settings do
         live "/profile", Profile
         live "/account", Account
-
-        scope "/notifications" do
-          live "/", Notifications
-        end
+        live "/account/usage/:item", Account, :usage
+        live "/account/swag", Account, :swag
 
         scope "/api_clients", ApiClients do
           live "/", Index

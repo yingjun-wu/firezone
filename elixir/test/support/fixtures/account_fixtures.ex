@@ -59,7 +59,9 @@ defmodule Portal.AccountFixtures do
     |> cast_embed(:features)
     |> cast_embed(:limits)
     |> cast_embed(:metadata)
-    |> Repo.insert!()
+    |> Portal.Account.changeset()
+    |> Repo.insert!(returning: true)
+    |> Ecto.reset_fields([:slugs])
   end
 
   @doc """
@@ -87,6 +89,18 @@ defmodule Portal.AccountFixtures do
   end
 
   @doc """
+  Generate an account with a Business plan.
+  """
+  def business_account_fixture(attrs \\ %{}) do
+    account = account_fixture(attrs)
+
+    account
+    |> cast(%{metadata: %{stripe: %{product_name: "Business"}}}, [])
+    |> cast_embed(:metadata)
+    |> Repo.update!()
+  end
+
+  @doc """
   Generate a disabled account.
   """
   def disabled_account_fixture(attrs \\ %{}) do
@@ -98,6 +112,15 @@ defmodule Portal.AccountFixtures do
       :disabled_reason
     ])
     |> Repo.update!()
+  end
+
+  @doc """
+  Gives the account a slug from before the portal checked the slug format,
+  such as one with hyphens or capitals.
+  """
+  def put_legacy_slug(%Portal.Account{} = account, slug) do
+    Repo.insert!(%Portal.AccountSlug{slug: slug, account_id: account.id})
+    account |> change(slug: slug) |> Repo.update!()
   end
 
   @doc """
@@ -120,12 +143,26 @@ defmodule Portal.AccountFixtures do
       :service_accounts_limit_exceeded,
       :sites_limit_exceeded,
       :admins_limit_exceeded,
-      :warning_last_sent_at
+      :warning_last_sent_at,
+      :seats_warning_last_sent_at,
+      :seats_warning_level,
+      :outdated_gateway_last_sent_at
     ])
     |> cast_embed(:config)
     |> cast_embed(:features)
     |> cast_embed(:limits)
     |> cast_embed(:metadata)
+    |> Portal.Account.changeset()
+    |> Repo.update!()
+  end
+
+  @doc """
+  Sets the staff-only `unified_devices` flag on an account, the way staff do.
+  """
+  def put_unified_devices(%Portal.Account{} = account, value) do
+    account
+    |> change()
+    |> put_embed(:metadata, %{unified_devices: value})
     |> Repo.update!()
   end
 

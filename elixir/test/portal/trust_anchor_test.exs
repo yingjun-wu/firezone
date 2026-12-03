@@ -19,6 +19,18 @@ defmodule Portal.TrustAnchorTest do
     der
   end
 
+  describe "changeset/1 for the system trust anchor" do
+    test "refuses any change" do
+      account = Portal.AccountFixtures.account_fixture()
+      {:ok, _ca} = Portal.DeviceCA.ensure(account.id)
+      trust_anchor = Repo.get_by!(TrustAnchor, account_id: account.id, system: true)
+
+      changeset = trust_anchor |> Ecto.Changeset.change(name: "Renamed") |> TrustAnchor.changeset()
+
+      assert %{base: ["is managed by Firezone"]} = errors_on(changeset)
+    end
+  end
+
   describe "changeset/1 basic validations" do
     test "validates name is required" do
       changeset = build_changeset(%{certs: [sample_cert_der()]})
@@ -410,6 +422,34 @@ defmodule Portal.TrustAnchorTest do
         |> Repo.update()
 
       assert Enum.map(updated.certificates, &certificate_der/1) == [sample_cert_der()]
+    end
+
+    test "keeps the rows of certificates that stay on the anchor" do
+      trust_anchor = trust_anchor_fixture(%{certs: [sample_cert_der()]})
+      [original] = trust_anchor.certificates
+
+      {:ok, updated} =
+        trust_anchor
+        |> change(%{name: "Renamed", certs: [sample_cert_der(), sample_additional_ca_der()]})
+        |> TrustAnchor.changeset()
+        |> Repo.update()
+
+      assert original.id in Enum.map(updated.certificates, & &1.id)
+      assert length(updated.certificates) == 2
+    end
+
+    test "deletes the rows of certificates that leave the anchor" do
+      trust_anchor = trust_anchor_fixture(%{certs: [sample_cert_der()]})
+      [original] = trust_anchor.certificates
+
+      {:ok, updated} =
+        trust_anchor
+        |> change(%{certs: [sample_additional_ca_der()]})
+        |> TrustAnchor.changeset()
+        |> Repo.update()
+
+      refute original.id in Enum.map(updated.certificates, & &1.id)
+      refute Repo.get_by(Portal.TrustAnchorCertificate, id: original.id)
     end
   end
 end

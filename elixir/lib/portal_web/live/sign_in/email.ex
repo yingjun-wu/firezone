@@ -1,6 +1,5 @@
 defmodule PortalWeb.SignIn.Email do
   use PortalWeb, {:live_view, layout: {PortalWeb.Layouts, :auth}}
-  alias __MODULE__.Database
 
   def mount(
         %{
@@ -15,7 +14,7 @@ defmodule PortalWeb.SignIn.Email do
       |> PortalWeb.Authentication.take_sign_in_params()
       |> Map.merge(PortalWeb.Authentication.take_sign_in_params(session))
 
-    account = Database.get_account_by_id_or_slug(account_id_or_slug)
+    account = PortalWeb.Accounts.get_by_id_or_slug(account_id_or_slug)
 
     with %Portal.Account{} = account <- account,
          {:ok, email} <- fetch_email(socket.assigns.live_action, account, session) do
@@ -54,7 +53,7 @@ defmodule PortalWeb.SignIn.Email do
         socket =
           socket
           |> put_flash(:error, "Account not found.")
-          |> redirect(to: ~p"/")
+          |> redirect(to: ~p"/sign_in")
 
         {:ok, socket}
 
@@ -108,7 +107,7 @@ defmodule PortalWeb.SignIn.Email do
         id="pin-input"
         phx-hook="PINInput"
         phx-update="ignore"
-        class="flex gap-3 justify-center mb-6"
+        class="flex gap-2 sm:gap-3 justify-center mb-6"
       >
         <input
           :for={i <- 0..5}
@@ -117,7 +116,7 @@ defmodule PortalWeb.SignIn.Email do
           maxlength="1"
           inputmode="text"
           autocomplete="off"
-          class="w-12 h-14 text-center text-xl font-semibold rounded-md border bg-input border-input-border text-heading outline-none focus:border-border-focus focus:ring-2 focus:ring-border-focus/30 transition-colors uppercase"
+          class="w-full min-w-0 max-w-12 h-14 text-center text-xl font-semibold rounded-md border bg-input border-input-border text-heading outline-none focus:border-border-focus focus:ring-2 focus:ring-border-focus/30 transition-colors uppercase"
         />
         <input type="hidden" name="secret" id="secret" />
       </div>
@@ -130,7 +129,7 @@ defmodule PortalWeb.SignIn.Email do
       </button>
     </form>
 
-    <div class={["mt-4 grid gap-2", if(@resend_action, do: "grid-cols-2", else: "grid-cols-1")]}>
+    <div class={["mt-4 grid gap-2", if(@resend_action, do: "grid-cols-1 sm:grid-cols-2", else: "grid-cols-1")]}>
       <Navigation.link
         href={~p"/#{@account_id_or_slug}?#{@redirect_params}"}
         class="relative flex items-center justify-center px-4 py-2.5 rounded-md border border-border-strong bg-surface hover:bg-raised transition-colors text-sm font-medium text-heading"
@@ -200,6 +199,9 @@ defmodule PortalWeb.SignIn.Email do
       as={:email}
       action={@resend_action}
       method="post"
+      phx-update="ignore"
+      phx-hook="AttachDisableSubmit"
+      phx-submit={JS.dispatch("form:disable_and_submit", to: "#resend-email")}
     >
       <Form.input type="hidden" name="email[email]" value={@email} />
       <Form.input :for={{key, value} <- @redirect_params} type="hidden" name={key} value={value} />
@@ -208,24 +210,10 @@ defmodule PortalWeb.SignIn.Email do
         class="relative w-full flex items-center justify-center px-4 py-2.5 rounded-md border border-border-strong bg-surface hover:bg-raised transition-colors text-sm font-medium text-heading"
       >
         <Core.icon name="ri-loop-left-line" class="absolute left-4 w-4 h-4 text-body" />
-        Resend email
+        <span data-disable-with="Sending...">Resend email</span>
       </button>
     </.form>
     """
   end
 
-  defmodule Database do
-    import Ecto.Query
-    alias Portal.Safe
-    alias Portal.Account
-
-    def get_account_by_id_or_slug(id_or_slug) do
-      query =
-        if Portal.Repo.valid_uuid?(id_or_slug),
-          do: from(a in Account, where: a.id == ^id_or_slug or a.slug == ^id_or_slug),
-          else: from(a in Account, where: a.slug == ^id_or_slug)
-
-      query |> Safe.unscoped() |> Safe.one()
-    end
-  end
 end

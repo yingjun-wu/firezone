@@ -9,7 +9,8 @@ defmodule PortalWeb.Policies.PostureComponents do
     "iru" => "Iru",
     "defender" => "Defender",
     "santa" => "Santa",
-    "sentinelone" => "SentinelOne"
+    "sentinelone" => "SentinelOne",
+    "sophos" => "Sophos"
   }
 
   @editor_class "font-mono text-xs leading-5 px-2 py-1.5 whitespace-pre"
@@ -25,6 +26,7 @@ defmodule PortalWeb.Policies.PostureComponents do
 
     ~H"""
     <div class="space-y-4">
+      <.device_trust_select id={"#{@id}-device-trust"} account={@account} state={@state} />
       <%= if not @conditions_enabled? and @state.availability == :locked do %>
         <Form.upgrade_locked_section
           account={@account}
@@ -42,6 +44,47 @@ defmodule PortalWeb.Policies.PostureComponents do
         {render_slot(@inner_block)}
         <.postures_section id={@id} account={@account} state={@state} />
       <% end %>
+    </div>
+    """
+  end
+
+  attr :id, :string, required: true
+  attr :account, :any, required: true
+  attr :state, :map, required: true
+
+  def device_trust_select(assigns) do
+    ~H"""
+    <div class="border-t border-border pt-4">
+      <div class="flex items-center justify-between gap-4 py-1">
+        <div>
+          <p class="text-xs font-semibold text-body">Device trust</p>
+          <p class="text-xs text-subtle">
+            Let in only devices that prove who they are with a certificate
+          </p>
+          <p :if={not @state.trust_anchors?} class="text-xs text-subtle">
+            Add a
+            <Navigation.link navigate={~p"/#{@account}/settings/trust_anchors"} class="font-medium underline hover:no-underline">
+              trust anchor
+            </Navigation.link>
+            to require your organization's certificates.
+          </p>
+        </div>
+        <select
+          id={@id}
+          name="policy[device_trust]"
+          phx-change="postures_device_trust"
+          class="shrink-0 text-xs rounded border border-border bg-raised text-heading px-2 py-1.5 outline-none focus:border-border-focus focus:ring-1 focus:ring-border-focus/30 transition-colors"
+        >
+          <option value="none" selected={@state.device_trust == :none}>Not required</option>
+          <option
+            value="organization"
+            selected={@state.device_trust == :organization}
+            disabled={not @state.trust_anchors? and @state.device_trust != :organization}
+          >
+            Organization PKI
+          </option>
+        </select>
+      </div>
     </div>
     """
   end
@@ -76,6 +119,8 @@ defmodule PortalWeb.Policies.PostureComponents do
   attr :account, :any, required: true
   attr :state, :map, required: true
   def postures_section(assigns) do
+    assigns = assign(assigns, :unconnected, Postures.unconnected_providers(assigns.state))
+
     ~H"""
     <div id={@id} class="border-t border-border pt-4">
       <div class="flex items-center justify-between gap-2 mb-3">
@@ -83,8 +128,7 @@ defmodule PortalWeb.Policies.PostureComponents do
           <h4 class="text-[10px] font-semibold tracking-widest uppercase text-subtle">
             Device posture
           </h4>
-          <Core.new_badge data-postures-new-badge />
-          <span class="text-[10px] text-muted">
+          <span class="text-[10px] text-subtle">
             (optional)
           </span>
         </div>
@@ -114,16 +158,12 @@ defmodule PortalWeb.Policies.PostureComponents do
         </div>
       </div>
       <div
-        :if={@state.availability == :enabled and not @state.trust_anchors?}
+        :if={@state.availability == :enabled and not is_nil(@state.wire) and @state.device_trust == :none}
         class="mb-3 flex items-start gap-1.5 rounded border border-warning-light bg-warning-light px-3 py-2 text-xs text-warning"
       >
         <Core.icon name="ri-error-warning-line" class="w-3.5 h-3.5 shrink-0 mt-0.5" />
         <span>
-          No
-          <Navigation.link navigate={~p"/#{@account}/settings/trust_anchors"} class="font-medium underline hover:no-underline">
-            trust anchors
-          </Navigation.link>
-          are defined. Devices will be identified by Firezone-reported attributes only.
+          Device trust is off. Devices without a certificate are matched on the serial number their Client reports, which a user can change.
           <Navigation.website_link path="/kb/device-trust" fragment="device-attributes" class="font-medium underline hover:no-underline">
             Learn more
           </Navigation.website_link>
@@ -140,6 +180,7 @@ defmodule PortalWeb.Policies.PostureComponents do
         </Form.upgrade_locked_section>
       <% else %>
         <input type="hidden" name="policy[postures]" value={Postures.hidden_value(@state)} />
+        <.unconnected_providers_warning providers={@unconnected} class="mb-3" />
         <.postures_checks :if={@state.tab == :simple} id={@id <> "-checks"} state={@state} />
         <.postures_json_editor :if={@state.tab == :json} id={@id <> "-json"} state={@state} />
       <% end %>
@@ -192,7 +233,10 @@ defmodule PortalWeb.Policies.PostureComponents do
               </Core.popover>
             </td>
             <td class="px-3 py-2.5 align-middle">
-              <div class="text-xs font-semibold text-body">{check.label}</div>
+              <div class="flex items-center gap-1.5 text-xs font-semibold text-body">
+                {check.label}
+                <.unavailable_check_icon :if={check.name in @enabled and not Postures.check_available?(@state, check)} />
+              </div>
               <div class="text-xs text-subtle mt-0.5">{check.description}</div>
             </td>
             <td class="px-3 py-2.5 align-middle">
@@ -292,6 +336,9 @@ defmodule PortalWeb.Policies.PostureComponents do
             </span>
             <span>{title}</span>
           </div>
+          <p class="text-xs text-subtle">
+            Skipped only when an MDM or EDR record puts the device on another platform.
+          </p>
         </dd>
       </div>
     </dl>
@@ -299,24 +346,34 @@ defmodule PortalWeb.Policies.PostureComponents do
   end
 
   attr :postures, :any, default: nil
+  attr :connected, :list, default: nil, doc: "enabled provider types; nil leaves checks unflagged"
 
   def postures_summary(%{postures: nil} = assigns), do: ~H""
 
   def postures_summary(assigns) do
-    state = Postures.new(:enabled, assigns.postures)
-    wire = state.wire
+    state = Postures.new(:enabled, assigns.postures, connected: assigns.connected || [])
+    flag? = not is_nil(assigns.connected)
 
     checks =
       case Postures.checks(state) do
-        {:ok, names} -> Enum.map(names, &check!/1)
-        :custom -> :custom
+        {:ok, names} ->
+          Enum.map(names, fn name ->
+            check = check!(name)
+            Map.put(check, :unavailable?, flag? and not Postures.check_available?(state, check))
+          end)
+
+        :custom ->
+          :custom
       end
 
-    assigns = assign(assigns, wire: wire, checks: checks)
+    unconnected = if flag?, do: Postures.unconnected_providers(state), else: []
+
+    assigns = assign(assigns, wire: state.wire, checks: checks, unconnected: unconnected)
 
     ~H"""
     <div class="mt-4">
       <%= if @checks == :custom do %>
+        <.unconnected_providers_warning providers={@unconnected} class="mb-2" />
         <JSONView.json_view id="policy-postures-rules" value={@wire} label="Device posture" hint="Custom rules" collapsed />
       <% else %>
         <h4 class="text-[10px] font-semibold tracking-widest uppercase text-subtle mb-2">
@@ -324,13 +381,41 @@ defmodule PortalWeb.Policies.PostureComponents do
         </h4>
         <ul class="rounded border border-border bg-raised divide-y divide-border">
           <li :for={check <- @checks} class="flex items-center gap-2 px-3 py-2">
-            <Core.icon name="ri-checkbox-circle-fill" class="w-3.5 h-3.5 shrink-0 text-success" />
+            <.unavailable_check_icon :if={check.unavailable?} />
+            <Core.icon :if={not check.unavailable?} name="ri-checkbox-circle-fill" class="w-3.5 h-3.5 shrink-0 text-success" />
             <span class="text-xs font-medium text-heading">{check.label}</span>
             <span class="text-xs text-subtle truncate">{check.description}</span>
           </li>
         </ul>
       <% end %>
     </div>
+    """
+  end
+
+  attr :providers, :list, required: true
+  attr :class, :string, default: nil
+
+  defp unconnected_providers_warning(assigns) do
+    ~H"""
+    <p
+      :if={@providers != []}
+      data-postures-unconnected
+      class={["flex items-start gap-1.5 rounded border border-warning/30 bg-warning-light px-3 py-2 text-xs text-warning", @class]}
+    >
+      <Core.icon name="ri-error-warning-line" class="w-3.5 h-3.5 shrink-0 mt-0.5" />
+      <span>
+        These rules use {Enum.map_join(@providers, ", ", &provider_label(Atom.to_string(&1)))}, but no enabled provider of
+        {if length(@providers) == 1, do: "that type", else: "those types"} is connected.
+      </span>
+    </p>
+    """
+  end
+
+  defp unavailable_check_icon(assigns) do
+    ~H"""
+    <span data-posture-check-unavailable title="No enabled provider that can answer this check is connected.">
+      <Core.icon name="ri-error-warning-line" class="w-3.5 h-3.5 shrink-0 text-warning" />
+    </span>
     """
   end
 

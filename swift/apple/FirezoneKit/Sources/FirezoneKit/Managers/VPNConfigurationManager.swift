@@ -67,11 +67,11 @@ public final class NETunnelProviderManagerFactory: TunnelProviderManagerFactory 
 
 // MARK: - VPNConfigurationManager
 
-enum VPNConfigurationManagerError: Error {
+enum VPNConfigurationManagerError: LocalizedError {
   case managerNotInitialized
   case savedProtocolConfigurationIsInvalid
 
-  var localizedDescription: String {
+  var errorDescription: String? {
     switch self {
     case .managerNotInitialized:
       return "NETunnelProviderManager is not yet initialized. Race condition?"
@@ -168,7 +168,7 @@ public final class VPNConfigurationManager {
     }
 
     let missingProviderBundleIdentifier = selected.configuration.providerBundleIdentifier == nil
-    let isManaged = missingProviderBundleIdentifier || selected.hasIdentityReference
+    let isManaged = missingProviderBundleIdentifier || selected.configuration.isManagedProfile
 
     Log.info(
       "Loaded the Firezone VPN configuration (managed=\(isManaged), clientCertificate=\(selected.hasIdentityReference))"
@@ -183,6 +183,10 @@ public final class VPNConfigurationManager {
       )
 
       selected.configuration.providerBundleIdentifier = selected.manager.extensionBundleIdentifier
+      // Once repaired, only this marker still shows that the administrator owns the profile.
+      var providerConfiguration = selected.configuration.providerConfiguration ?? [:]
+      providerConfiguration[Configuration.Keys.managedProfile] = "true"
+      selected.configuration.providerConfiguration = providerConfiguration
       selected.manager.protocolConfiguration = selected.configuration
 
       try await selected.manager.saveToPreferences()
@@ -276,10 +280,7 @@ public final class VPNConfigurationManager {
     let configuration = Configuration()
     configuration.loadProviderConfiguration(try providerConfiguration())
 
-    return SignInSettings(
-      authURL: configuration.authURL,
-      accountSlug: configuration.accountSlug
-    )
+    return configuration.signInSettings
   }
 
   /// Whether the Internet Resource is switched on in the profile the app shares with
@@ -289,6 +290,14 @@ public final class VPNConfigurationManager {
     configuration.loadProviderConfiguration(try providerConfiguration())
 
     return configuration.internetResourceEnabled
+  }
+
+  /// The local IPs the tunnel advertises as additional host candidates.
+  public func additionalHostCandidates() throws -> [String] {
+    let configuration = Configuration()
+    configuration.loadProviderConfiguration(try providerConfiguration())
+
+    return configuration.additionalHostCandidates
   }
 
   func providerConfiguration() throws -> [String: String] {
@@ -352,5 +361,13 @@ public final class VPNConfigurationManager {
 
     try await manager.saveToPreferences()
     try await manager.loadFromPreferences()
+  }
+}
+
+extension NETunnelProviderProtocol {
+  /// Whether an administrator installed this configuration, so its settings are theirs.
+  public var isManagedProfile: Bool {
+    identityReference != nil
+      || providerConfiguration?[Configuration.Keys.managedProfile] as? String == "true"
   }
 }

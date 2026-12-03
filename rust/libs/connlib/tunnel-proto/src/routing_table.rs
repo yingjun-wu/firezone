@@ -1,7 +1,6 @@
 use std::{
     cmp::Ordering,
     collections::BTreeSet,
-    hash::RandomState,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     num::NonZeroUsize,
 };
@@ -11,9 +10,8 @@ use ip_network::{IpNetwork, Ipv4Network, Ipv6Network};
 use ip_network_table::IpNetworkTable;
 use ip_packet::{Protocol, UnsupportedProtocol};
 use itertools::Itertools as _;
-use lru::LruCache;
 
-use crate::filter_engine::FilterEngine;
+use crate::{cache::Cache, filter_engine::FilterEngine};
 
 /// How many IP + port combinations we will at most cache for fast routing table lookups.
 ///
@@ -23,23 +21,26 @@ use crate::filter_engine::FilterEngine;
 /// in parallel which ought to be enough for most people. Very likely, other packet processing will
 /// be the culprit for low throughput if we have more than 1024 connections, plus the cache uses an LRU
 /// eviction pattern, thus prioritizing the most recently used connections.
-const MAX_CACHE_ENTRIES: NonZeroUsize = NonZeroUsize::new(1024).expect("1024 > 0");
+pub(crate) const MAX_CACHE_ENTRIES: NonZeroUsize = NonZeroUsize::new(1024).expect("1024 > 0");
 
 pub(crate) trait RouteEntry: Ord + Clone {
     fn filter(&self) -> &FilterEngine;
     fn resource_id(&self) -> ResourceId;
 
-    /// An entry-level tie-breaker applied after filter breadth
-    /// but before the network prefix-length comparison.
+    /// Compares how specifically two entries describe their destination.
+    ///
+    /// Takes precedence over the network prefix length.
     fn specificity(&self, other: &Self) -> Ordering {
         let _ = other;
         Ordering::Equal
     }
 }
 
+type MatchKey = (IpAddr, FilterProtocol, FilterMode);
+
 pub(crate) struct RoutingTable<T> {
     inner: IpNetworkTable<BTreeSet<T>>,
-    match_cache: LruCache<(IpAddr, FilterProtocol, FilterMode), Option<Vec<T>>, RandomState>,
+    match_cache: Cache<MatchKey, Option<Vec<T>>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -86,7 +87,7 @@ impl<T> Default for RoutingTable<T> {
     fn default() -> Self {
         Self {
             inner: IpNetworkTable::new(),
-            match_cache: LruCache::with_hasher(MAX_CACHE_ENTRIES, RandomState::new()),
+            match_cache: Cache::new(MAX_CACHE_ENTRIES),
         }
     }
 }
@@ -133,6 +134,29 @@ where
         }
     }
 
+    /// Removes the entries for exactly `network` that match `predicate`.
+    pub(crate) fn remove_where(&mut self, network: IpNetwork, predicate: impl Fn(&T) -> bool) {
+        self.match_cache.clear();
+
+        let Some(entries) = self.inner.exact_match_mut(network) else {
+            return;
+        };
+
+        for _ in entries.extract_if(.., |entry| predicate(entry)) {}
+
+        if entries.is_empty() {
+            self.inner.remove(network);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn entries(&self) -> Vec<(IpNetwork, BTreeSet<T>)> {
+        self.inner
+            .iter()
+            .map(|(network, entries)| (network, entries.clone()))
+            .collect()
+    }
+
     /// Removes all entries for a given resource ID.
     pub(crate) fn remove_by_id(&mut self, id: ResourceId) {
         self.match_cache.clear();
@@ -148,7 +172,8 @@ where
 
     /// Returns address matches, or `None` if no network covers `ip`.
     ///
-    /// Entries are ordered by filter breadth, specificity, prefix length and resource ID.
+    /// Entries whose filter denies the traffic are excluded. The remaining ones are ordered by
+    /// specificity, prefix length, filter breadth and resource ID, most specific first.
     /// An empty list means that the address is covered but traffic is denied.
     pub(crate) fn matches(
         &mut self,
@@ -156,33 +181,11 @@ where
         protocol: Result<Protocol, UnsupportedProtocol>,
         filter_mode: FilterMode,
     ) -> Option<&[T]> {
-        self.match_cache
-            .get_or_insert((ip, FilterProtocol::from(&protocol), filter_mode), || {
-                let mut entries = self
-                    .inner
-                    .matches(ip)
-                    .flat_map(|(network, entries)| {
-                        entries.iter().map(move |entry| (network, entry))
-                    })
-                    .peekable();
-                entries.peek()?;
+        let key = (ip, FilterProtocol::from(&protocol), filter_mode);
 
-                Some(
-                    entries
-                        .filter(|(_, entry)| filter_mode.allows(entry.filter(), protocol.clone()))
-                        .sorted_by(|(l_net, l_entry), (r_net, r_entry)| {
-                            r_entry
-                                .filter()
-                                .breadth()
-                                .cmp(&l_entry.filter().breadth())
-                                .then(l_entry.specificity(r_entry))
-                                .then(by_netmask(l_net, r_net))
-                                .then_with(|| l_entry.resource_id().cmp(&r_entry.resource_id()))
-                                .reverse()
-                        })
-                        .map(|(_, entry)| entry.clone())
-                        .collect(),
-                )
+        self.match_cache
+            .get_or_insert_with(key, || {
+                sorted_matches(&self.inner, ip, protocol, filter_mode)
             })
             .as_deref()
     }
@@ -190,6 +193,37 @@ where
     pub(crate) fn networks(&self) -> impl Iterator<Item = IpNetwork> + '_ {
         self.inner.iter().map(|(n, _)| n)
     }
+}
+
+fn sorted_matches<T>(
+    table: &IpNetworkTable<BTreeSet<T>>,
+    ip: IpAddr,
+    protocol: Result<Protocol, UnsupportedProtocol>,
+    filter_mode: FilterMode,
+) -> Option<Vec<T>>
+where
+    T: RouteEntry,
+{
+    let mut entries = table
+        .matches(ip)
+        .flat_map(|(network, entries)| entries.iter().map(move |entry| (network, entry)))
+        .peekable();
+    entries.peek()?;
+
+    Some(
+        entries
+            .filter(|(_, entry)| filter_mode.allows(entry.filter(), protocol.clone()))
+            .sorted_by(|(l_net, l_entry), (r_net, r_entry)| {
+                l_entry
+                    .specificity(r_entry)
+                    .then(by_netmask(l_net, r_net))
+                    .then(r_entry.filter().breadth().cmp(&l_entry.filter().breadth()))
+                    .then_with(|| l_entry.resource_id().cmp(&r_entry.resource_id()))
+                    .reverse()
+            })
+            .map(|(_, entry)| entry.clone())
+            .collect(),
+    )
 }
 
 /// Compares two networks by their prefix length (netmask).
@@ -246,8 +280,8 @@ mod tests {
     #[test]
     fn matches_returns_all_entries_in_preference_order() {
         let mut table = RoutingTable::new();
-        table.upsert(net("10.0.0.0/8"), entry(1, R1, permit_all()));
-        table.upsert(net("10.20.0.0/16"), entry(1, R2, permit_tcp(443)));
+        table.upsert(net("10.0.0.0/8"), entry(1, R1, permit_tcp(443)));
+        table.upsert(net("10.20.0.0/16"), entry(1, R2, permit_all()));
         table.upsert(net("10.20.0.0/16"), entry(1, R3, permit_tcp(443)));
 
         let matches = &table
@@ -263,7 +297,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             matches.iter().map(|entry| entry.id).collect::<Vec<_>>(),
-            vec![R1]
+            vec![R2]
         );
     }
 
@@ -348,32 +382,22 @@ mod tests {
     }
 
     #[test]
-    fn dns_more_specific_pattern_wins_but_filter_beats_it() {
+    fn more_specific_pattern_wins_if_its_filter_allows_the_traffic() {
         let mut t = RoutingTable::<TestEntry>::new();
         let net = ip("1.2.3.4").into();
-
-        // R1: higher specificity (exact), R2: lower specificity (wildcard).
-        // Both permit TCP/80; R1 wins on specificity.
-        t.upsert(net, entry(2, R1, permit_tcp(80)));
+        t.upsert(net, entry(2, R1, permit_all()));
         t.upsert(net, entry(1, R2, permit_tcp(80)));
-        assert_eq!(
-            t.matches(ip("1.2.3.4"), tcp(80), FilterMode::Apply)
-                .unwrap()
-                .first()
-                .map(|e| e.id),
-            Some(R1)
-        );
+        t.upsert(net, entry(3, R3, permit_tcp(443)));
 
-        // R3: lower specificity than R1, but the only entry that permits TCP/443.
-        // A matching filter beats a non-matching one regardless of specificity.
-        t.upsert(net, entry(1, R3, permit_tcp(443)));
-        assert_eq!(
-            t.matches(ip("1.2.3.4"), tcp(443), FilterMode::Apply)
+        let ids = |t: &mut RoutingTable<TestEntry>, port| {
+            t.matches(ip("1.2.3.4"), tcp(port), FilterMode::Apply)
                 .unwrap()
-                .first()
-                .map(|e| e.id),
-            Some(R3)
-        );
+                .iter()
+                .map(|e| e.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&mut t, 80), vec![R1, R2]);
+        assert_eq!(ids(&mut t, 443), vec![R3, R1]);
     }
 
     #[test]
@@ -404,6 +428,37 @@ mod tests {
         assert!(
             t.matches(ip("10.1.2.3"), tcp(80), FilterMode::Apply)
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn remove_where() {
+        let mut t = RoutingTable::new();
+        t.upsert(net("10.0.0.0/8"), entry(1, R1, permit_all()));
+        t.upsert(net("10.0.0.0/8"), entry(1, R2, permit_all()));
+        t.upsert(net("172.16.0.0/12"), entry(1, R1, permit_all()));
+
+        t.remove_where(net("10.0.0.0/8"), |e| e.id == R1);
+        assert_eq!(
+            t.matches(ip("10.1.2.3"), tcp(80), FilterMode::Apply)
+                .unwrap()
+                .iter()
+                .map(|e| e.id)
+                .collect::<Vec<_>>(),
+            vec![R2]
+        );
+
+        t.remove_where(net("10.0.0.0/8"), |e| e.id == R2);
+        assert!(
+            t.matches(ip("10.1.2.3"), tcp(80), FilterMode::Apply)
+                .is_none()
+        );
+        assert_eq!(
+            t.entries(),
+            vec![(
+                net("172.16.0.0/12"),
+                BTreeSet::from([entry(1, R1, permit_all())])
+            )]
         );
     }
 

@@ -9,17 +9,19 @@
 #![cfg_attr(test, allow(clippy::print_stderr))]
 
 use connlib_model::{
-    ClientId, ClientOrGatewayId, GatewayId, IceCandidate, ResourceId, ResourceList,
+    ClientId, ClientOrGatewayId, GatewayId, IceCandidate, RelayId, ResourceId, ResourceView,
 };
 use dns_types::DomainName;
 use ip_network::{IpNetwork, Ipv4Network, Ipv6Network};
 use logging::DisplayBTreeSet;
 use std::{
     collections::BTreeSet,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
 };
 
 mod authorization_rejections;
+mod batch;
+mod cache;
 mod client;
 mod conn_track;
 pub mod dns;
@@ -31,7 +33,6 @@ mod malicious_behaviour;
 pub mod messages;
 pub mod otel;
 mod p2p_control;
-mod packet_kind;
 mod peer_store;
 mod portal_connection;
 #[cfg(test)]
@@ -40,7 +41,6 @@ mod test_utils;
 mod proptest;
 mod routing_table;
 mod unique_packet_buffer;
-mod unix_ts;
 pub mod unroutable_packet;
 
 pub const IPV4_TUNNEL: Ipv4Network = match Ipv4Network::new(Ipv4Addr::new(100, 64, 0, 0), 11) {
@@ -57,9 +57,10 @@ pub use client::dns_config::DnsMapping;
 pub use client::resource;
 pub use client::{ClientState, DNS_SENTINELS_V4, DNS_SENTINELS_V6, IPV4_RESOURCES, IPV6_RESOURCES};
 pub use dns::DnsResourceRecord;
-pub use gateway::{DnsResourceNatEntry, GatewayState, ResolveDnsRequest};
+pub use gateway::{GatewayState, ResolveDnsRequest, SiteDnsQuery};
 #[cfg(feature = "malicious-behaviour")]
 pub use malicious_behaviour::{Guard as MaliciousBehaviourGuard, MaliciousBehaviour};
+pub use otel_instruments::DropReason;
 pub use unroutable_packet::UnroutablePacket;
 
 // TODO: Evaluate moving the data types shared by `tunnel-proto`, `tunnel`, and
@@ -72,6 +73,8 @@ pub enum ResourceAuthorizationStatus {
     /// The authorization was installed on a new or reused connection.
     /// This does not imply that the peer is reachable yet.
     Applied,
+    /// An invalid peer key prevented the transport from being created.
+    Failed,
     /// No pending request remained; existing connection state was not changed.
     Ignored,
 }
@@ -97,17 +100,24 @@ pub enum ClientEvent {
     DeviceDomainQueried {
         domain: DomainName,
     },
-    /// The list of resources or connected device peers has changed; UI clients
-    /// may have to be updated.
+    /// A PTR query in the device domain asks the portal which names it lists.
+    DeviceDomainBrowsed {
+        domain: DomainName,
+    },
+    /// The list of resources has changed and UI clients may have to be updated.
     ResourcesChanged {
-        resources: ResourceList,
+        resources: Vec<ResourceView>,
     },
     DnsRecordsChanged {
         records: BTreeSet<DnsResourceRecord>,
     },
     TunInterfaceUpdated(TunConfig),
-    /// We ran out of relays and need a new set from the portal.
-    NoRelays,
+    /// We ran out of relays and need a new set from the portal, without the excluded ones.
+    NoRelays {
+        excluded_relay_ids: Vec<RelayId>,
+    },
+    /// Another device behind our NAT uses our public socket: we need to move to a new port.
+    SocketTaken,
 }
 
 #[derive(Clone, derive_more::Debug, PartialEq, Eq, Hash)]
@@ -152,8 +162,12 @@ pub enum GatewayEvent {
         candidates: BTreeSet<IceCandidate>,
     },
     ResolveDns(ResolveDnsRequest),
-    /// We ran out of relays and need a new set from the portal.
-    NoRelays,
+    /// We ran out of relays and need a new set from the portal, without the excluded ones.
+    NoRelays {
+        excluded_relay_ids: Vec<RelayId>,
+    },
+    /// Another device behind our NAT uses our public socket: we need to move to a new port.
+    SocketTaken,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -172,6 +186,34 @@ pub fn is_peer(dst: IpAddr) -> bool {
     match dst {
         IpAddr::V4(v4) => IPV4_TUNNEL.contains(v4),
         IpAddr::V6(v6) => IPV6_TUNNEL.contains(v6),
+    }
+}
+
+fn additional_host_candidates(sockets: Vec<SocketAddr>) -> BTreeSet<SocketAddr> {
+    sockets
+        .into_iter()
+        .filter(|socket| {
+            let ip = socket.ip();
+
+            if ip.is_unspecified() || is_routed_through_tunnel(ip) {
+                tracing::debug!(%ip, "Ignoring unusable additional host candidate");
+
+                return false;
+            }
+
+            true
+        })
+        .collect()
+}
+
+fn is_routed_through_tunnel(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            IPV4_TUNNEL.contains(v4) || IPV4_RESOURCES.contains(v4) || DNS_SENTINELS_V4.contains(v4)
+        }
+        IpAddr::V6(v6) => {
+            IPV6_TUNNEL.contains(v6) || IPV6_RESOURCES.contains(v6) || DNS_SENTINELS_V6.contains(v6)
+        }
     }
 }
 

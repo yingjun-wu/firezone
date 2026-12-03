@@ -1,6 +1,6 @@
 //! This crates contains shared types and behavior between all the other libraries.
 //!
-//! This includes types provided by external crates, i.e. [boringtun] to make sure that
+//! This includes types provided by external crates, i.e. [sanstun] to make sure that
 //! we are using the same version across our own crates.
 
 #![cfg_attr(test, allow(clippy::unwrap_used))]
@@ -9,11 +9,11 @@
 mod make_id;
 mod view;
 
-pub use boringtun::x25519::PublicKey;
-pub use boringtun::x25519::StaticSecret;
+pub use sanstun::PublicKey;
+pub use sanstun::StaticSecret;
 pub use view::{
-    CidrResourceView, ConnectedDeviceView, DnsResourceView, InternetResourceView, ResourceList,
-    ResourceStatus, ResourceView,
+    CidrResourceView, ConnectedDeviceView, DevicePoolResourceView, DnsResourceView,
+    InternetResourceView, ResourceStatus, ResourceView,
 };
 
 use serde::{Deserialize, Serialize};
@@ -100,7 +100,7 @@ impl IpStack {
 
 /// A signalling candidate on the wire: an SDP `candidate:` string.
 ///
-/// A thin wrapper — the codec (ICE vs ICE-less) lives in `snownet`. `priority`
+/// A thin wrapper; the codec (ICE vs Frostlink) lives in `snownet`. `priority`
 /// is extracted once to preserve the `host > srflx > relay` signalling order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IceCandidate {
@@ -131,7 +131,7 @@ impl PartialOrd for IceCandidate {
 impl Ord for IceCandidate {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         // Higher priority first; the tie-break keeps distinct candidates that
-        // share a priority (ICE-less priority is per-kind, so same-kind collide).
+        // share a priority (Frostlink priority is per-kind, so same-kind collide).
         self.priority
             .cmp(&other.priority)
             .reverse()

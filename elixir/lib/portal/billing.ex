@@ -19,10 +19,6 @@ defmodule Portal.Billing do
     fetch_config!(:plan_product_ids)
   end
 
-  def adhoc_device_product_id do
-    fetch_config!(:adhoc_device_product_id)
-  end
-
   # Limits and Features
 
   @doc """
@@ -98,10 +94,10 @@ defmodule Portal.Billing do
 
   @doc """
   Returns the plan type for the account based on the Stripe product name.
-  Returns :enterprise, :team, :starter, or :unknown.
+  Returns :enterprise, :business, :team, :starter, or :unknown.
   """
   @spec plan_type(Portal.Account.t() | String.t() | nil) ::
-          :enterprise | :team | :starter | :unknown
+          :enterprise | :business | :team | :starter | :unknown
   def plan_type(%Portal.Account{metadata: %{stripe: %{product_name: product_name}}}),
     do: plan_type(product_name)
 
@@ -110,6 +106,7 @@ defmodule Portal.Billing do
   def plan_type(product_name) when is_binary(product_name) do
     cond do
       String.starts_with?(product_name, "Enterprise") -> :enterprise
+      product_name == "Business" -> :business
       product_name == "Team" -> :team
       product_name == "Starter" -> :starter
       true -> :unknown
@@ -119,12 +116,69 @@ defmodule Portal.Billing do
   def plan_type(nil), do: :unknown
 
   @spec paid_plan?(Portal.Account.t()) :: boolean()
-  def paid_plan?(%Portal.Account{} = account), do: plan_type(account) in [:team, :enterprise]
+  def paid_plan?(%Portal.Account{} = account), do: plan_type(account) in [:team, :business, :enterprise]
 
   def users_limit_exceeded?(%Portal.Account{} = account, users_count) do
     not is_nil(account.limits.users_count) and
       users_count > account.limits.users_count
   end
+
+  @no_active_actors %{users: 0, service_accounts: 0}
+
+  @doc """
+  Monthly active seats: distinct enabled users, admins and service accounts
+  who connected a client in the last month. Up to `adhoc_service_accounts_count`
+  active service accounts take no seat, the others take one each.
+  """
+  @spec count_monthly_active_users(Portal.Account.t()) :: non_neg_integer()
+  def count_monthly_active_users(%Portal.Account{} = account) do
+    monthly_active_usage(account).seats
+  end
+
+  @doc """
+  The seats used, as `count_monthly_active_users/1` returns them, and the active
+  service accounts that take no seat because of `adhoc_service_accounts_count`.
+  """
+  @spec monthly_active_usage(Portal.Account.t()) :: %{
+          seats: non_neg_integer(),
+          adhoc_service_accounts: non_neg_integer()
+        }
+  def monthly_active_usage(%Portal.Account{} = account) do
+    counts =
+      [account.id]
+      |> Database.count_monthly_active_actors_by_account()
+      |> Map.get(account.id, @no_active_actors)
+
+    seats = seats_used(account, counts)
+    service_accounts_in_seats = seats - counts.users
+
+    %{seats: seats, adhoc_service_accounts: counts.service_accounts - service_accounts_in_seats}
+  end
+
+  @doc """
+  Same as `count_monthly_active_users/1` for many accounts at once, as a map of
+  account id to count.
+  """
+  @spec count_monthly_active_users_by_account([Portal.Account.t()]) :: %{
+          Ecto.UUID.t() => non_neg_integer()
+        }
+  def count_monthly_active_users_by_account(accounts) do
+    counts =
+      accounts
+      |> Enum.map(& &1.id)
+      |> Database.count_monthly_active_actors_by_account()
+
+    Map.new(accounts, fn account ->
+      {account.id, seats_used(account, Map.get(counts, account.id, @no_active_actors))}
+    end)
+  end
+
+  defp seats_used(%{limits: %{adhoc_service_accounts_count: nil}}, counts), do: counts.users
+
+  defp seats_used(%{limits: %{adhoc_service_accounts_count: adhoc}}, counts),
+    do: counts.users + max(counts.service_accounts - adhoc, 0)
+
+  defp seats_used(_account, counts), do: counts.users + counts.service_accounts
 
   def seats_limit_exceeded?(%Portal.Account{} = account, active_users_count) do
     not is_nil(account.limits.monthly_active_users_count) and
@@ -133,7 +187,7 @@ defmodule Portal.Billing do
 
   def can_create_users?(%Portal.Account{} = account) do
     users_count = Database.count_users_for_account(account)
-    active_users_count = Database.count_1m_active_users_for_account(account)
+    active_users_count = count_monthly_active_users(account)
 
     cond do
       not Portal.Account.active?(account) ->
@@ -202,6 +256,26 @@ defmodule Portal.Billing do
          api_clients_count < account.limits.api_clients_count)
   end
 
+  @doc """
+  Returns `true` when connecting `device_id` would put the actor over its
+  `connected_devices_per_actor` limit. A `nil` limit means unlimited. The device
+  itself is not counted, so a client that reconnects is never refused.
+  """
+  @spec connected_devices_limit_reached?(Portal.Account.t(), Ecto.UUID.t(), Ecto.UUID.t()) ::
+          boolean()
+  def connected_devices_limit_reached?(%Portal.Account{} = account, actor_id, device_id) do
+    case account.limits && account.limits.connected_devices_per_actor do
+      nil ->
+        false
+
+      limit ->
+        connected =
+          Portal.Presence.Devices.online_client_ids_for_actor(account.id, actor_id, device_id)
+
+        length(connected) >= limit
+    end
+  end
+
   @type actor_enable_limit_error ::
           :users_limit_reached
           | :admin_users_limit_reached
@@ -266,6 +340,7 @@ defmodule Portal.Billing do
   `false` otherwise.
 
   Note: seats_limit_exceeded is a soft limit - it doesn't block sign-ins.
+  The Business plan enforces seats per user, see `client_seat_restricted?/2`.
   A warning is logged by CheckAccountLimits worker when first exceeded.
   """
   @spec client_sign_in_restricted?(Portal.Account.t()) :: boolean()
@@ -280,11 +355,75 @@ defmodule Portal.Billing do
   limits exceeded), `false` otherwise.
 
   Note: seats_limit_exceeded is a soft limit - it doesn't block connections.
+  The Business plan enforces seats per user, see `client_seat_restricted?/2`.
   A warning is logged by CheckAccountLimits worker when first exceeded.
   """
   @spec client_connect_restricted?(Portal.Account.t()) :: boolean()
   def client_connect_restricted?(%Portal.Account{} = account) do
     account.users_limit_exceeded or account.service_accounts_limit_exceeded
+  end
+
+  @doc """
+  Business plan seat enforcement for a single user. Returns `true` only when the
+  user is not yet a monthly active user and every seat is already taken, so
+  the user would push the account past its limit. Users who are already active
+  are never restricted. Other plans are never restricted.
+  """
+  @spec client_seat_restricted?(Portal.Account.t(), Ecto.UUID.t()) :: boolean()
+  def client_seat_restricted?(%Portal.Account{} = account, actor_id) do
+    limit = account.limits && account.limits.monthly_active_users_count
+
+    plan_type(account) == :business and is_integer(limit) and
+      not Database.actor_active_in_last_month?(account, actor_id) and
+      seats_used_with_actor(account, actor_id) > limit
+  end
+
+  defp seats_used_with_actor(account, actor_id) do
+    counts =
+      [account.id]
+      |> Database.count_monthly_active_actors_by_account()
+      |> Map.get(account.id, @no_active_actors)
+
+    counts =
+      if Database.service_account?(account, actor_id) do
+        Map.update!(counts, :service_accounts, &(&1 + 1))
+      else
+        Map.update!(counts, :users, &(&1 + 1))
+      end
+
+    seats_used(account, counts)
+  end
+
+  @low_seats_threshold 0.1
+
+  @doc """
+  Whether the account's plan sends seat limit warning emails to its admins.
+  """
+  @spec seats_warning_plan?(Portal.Account.t()) :: boolean()
+  def seats_warning_plan?(%Portal.Account{} = account), do: plan_type(account) == :business
+
+  @doc """
+  Where a Business or Enterprise account stands against its monthly active seat limit.
+
+    * `:approaching` - fewer than 10% of seats remain, at least one is free
+    * `:at_limit` - every seat is used; Business blocks new users from here
+    * `:over` - more active users than seats
+    * `:clear` - plenty of seats remain
+
+  Returns `nil` for other plans and for accounts without a seat limit.
+  """
+  @spec seats_warning_level(Portal.Account.t(), non_neg_integer()) ::
+          :approaching | :at_limit | :over | :clear | nil
+  def seats_warning_level(%Portal.Account{} = account, active_users_count) do
+    limit = account.limits && account.limits.monthly_active_users_count
+
+    cond do
+      plan_type(account) not in [:business, :enterprise] or not is_integer(limit) -> nil
+      active_users_count > limit -> :over
+      active_users_count == limit -> :at_limit
+      (limit - active_users_count) / limit < @low_seats_threshold -> :approaching
+      true -> :clear
+    end
   end
 
   @doc """
@@ -301,7 +440,7 @@ defmodule Portal.Billing do
         users_limit_exceeded:
           users_limit_exceeded?(account, Database.count_users_for_account(account)),
         seats_limit_exceeded:
-          seats_limit_exceeded?(account, Database.count_1m_active_users_for_account(account)),
+          seats_limit_exceeded?(account, count_monthly_active_users(account)),
         service_accounts_limit_exceeded:
           service_accounts_limit_exceeded?(
             account,
@@ -356,16 +495,11 @@ defmodule Portal.Billing do
     customer_id = account.metadata.stripe.customer_id
 
     with {:ok, _customer} <-
-           APIClient.update_customer(
-             secret_key,
-             customer_id,
-             account.legal_name,
-             %{
-               account_id: account.id,
-               account_name: account.name,
-               account_slug: account.slug
-             }
-           ) do
+           APIClient.update_customer_metadata(secret_key, customer_id, %{
+             account_id: account.id,
+             account_name: account.name,
+             account_slug: account.slug
+           }) do
       {:ok, account}
     else
       {:error, {status, body}} ->
@@ -431,8 +565,10 @@ defmodule Portal.Billing do
 
     case APIClient.fetch_customer_subscriptions(secret_key, customer_id) do
       {:ok, %{"data" => subscriptions}} ->
-        Enum.reduce_while(subscriptions, :ok, fn %{"id" => subscription_id}, :ok ->
-          cancel_subscription_by_id(secret_key, customer_id, subscription_id)
+        subscriptions
+        |> Enum.reject(&(&1["status"] == "incomplete_expired"))
+        |> Enum.reduce_while(:ok, fn subscription, :ok ->
+          cancel_subscription(secret_key, customer_id, subscription)
         end)
 
       {:error, reason} ->
@@ -448,6 +584,43 @@ defmodule Portal.Billing do
   def list_all_subscriptions do
     secret_key = fetch_config!(:secret_key)
     APIClient.list_all_subscriptions(secret_key)
+  end
+
+  defp cancel_subscription(secret_key, customer_id, %{"id" => subscription_id} = subscription) do
+    case cancel_subscription_by_id(secret_key, customer_id, subscription_id) do
+      {:cont, :ok} -> keep_collecting_debt(secret_key, customer_id, subscription)
+      {:halt, error} -> {:halt, error}
+    end
+  end
+
+  # Canceling turns off collection of open invoices; keep collecting what is already owed.
+  defp keep_collecting_debt(secret_key, customer_id, %{"id" => subscription_id, "status" => status})
+       when status in ["past_due", "unpaid"] do
+    with {:ok, %{"data" => invoices}} <-
+           APIClient.fetch_open_subscription_invoices(secret_key, subscription_id),
+         :ok <- resume_invoice_collection(secret_key, invoices) do
+      {:cont, :ok}
+    else
+      {:error, reason} ->
+        Logger.error("Cannot resume collection of a canceled Stripe subscription's invoices",
+          customer_id: customer_id,
+          subscription_id: subscription_id,
+          reason: inspect(reason)
+        )
+
+        {:halt, {:error, :retry_later}}
+    end
+  end
+
+  defp keep_collecting_debt(_secret_key, _customer_id, _subscription), do: {:cont, :ok}
+
+  defp resume_invoice_collection(secret_key, invoices) do
+    Enum.reduce_while(invoices, :ok, fn %{"id" => invoice_id}, :ok ->
+      case APIClient.update_invoice_auto_advance(secret_key, invoice_id, true) do
+        {:ok, _invoice} -> {:cont, :ok}
+        {:error, reason} -> {:halt, {:error, reason}}
+      end
+    end)
   end
 
   defp cancel_subscription_by_id(secret_key, customer_id, subscription_id) do
@@ -661,17 +834,61 @@ defmodule Portal.Billing do
     end
   end
 
-  def on_account_name_or_slug_changed(%Portal.Account{} = account) do
-    cond do
-      not account_provisioned?(account) ->
-        :ok
+  @doc """
+  Sends the account ID, current name and current slug of the account to the
+  metadata of its Stripe customer. Nothing else on the customer changes.
 
-      not enabled?() ->
-        :ok
+  It reads the account again under the lock that Stripe events of the
+  customer take, so a slow send for an older change cannot land in Stripe
+  after a newer one.
+  """
+  @spec sync_stripe_customer(Ecto.UUID.t()) :: :ok | {:error, :retry_later}
+  def sync_stripe_customer(account_id) do
+    with %Portal.Account{} = account <- Database.get_account(account_id),
+         true <- account_provisioned?(account) do
+      account.metadata.stripe.customer_id
+      |> EventHandler.with_current_account(fn
+        nil -> {:ok, nil}
+        current -> update_stripe_customer(current)
+      end)
+      |> case do
+        {:ok, _account} -> :ok
+        {:error, _reason} -> {:error, :retry_later}
+      end
+    else
+      _ -> :ok
+    end
+  end
 
-      true ->
-        {:ok, _customer} = update_stripe_customer(account)
-        :ok
+  @doc """
+  Creates a single-use promotion code for `coupon_id` that stops working at
+  `expires_at`. Calls with the same `idempotency_key` and arguments within 24
+  hours return the code Stripe made the first time.
+  """
+  # Stripe keeps idempotency keys for a day, so the code is looked up first
+  # to make later retries return the code instead of failing on it.
+  def create_promotion_code(code, coupon_id, metadata, %DateTime{} = expires_at, idempotency_key) do
+    secret_key = fetch_config!(:secret_key)
+
+    case APIClient.fetch_promotion_code(secret_key, code) do
+      {:ok, %{"code" => code}} ->
+        {:ok, code}
+
+      {:error, :not_found} ->
+        with {:ok, %{"code" => code}} <-
+               APIClient.create_promotion_code(
+                 secret_key,
+                 code,
+                 coupon_id,
+                 metadata,
+                 expires_at,
+                 idempotency_key
+               ) do
+          {:ok, code}
+        end
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 
@@ -737,7 +954,13 @@ defmodule Portal.Billing do
     alias Portal.Safe
     alias Portal.Account
     alias Portal.Actor
-    alias Portal.Device
+    alias Portal.DeviceActor
+
+    def get_account(account_id) do
+      from(a in Account, where: a.id == ^account_id)
+      |> Safe.unscoped()
+      |> Safe.one()
+    end
 
     def update(changeset) do
       changeset
@@ -790,21 +1013,47 @@ defmodule Portal.Billing do
       |> Safe.aggregate(:count)
     end
 
-    def count_1m_active_users_for_account(%Account{} = account) do
-      from(d in Device, as: :devices)
-      |> where([devices: d], d.type == :client)
-      |> where([devices: d], d.account_id == ^account.id)
-      |> where([devices: d], d.last_seen_at > ago(1, "month"))
-      |> join(:inner, [devices: d], a in Actor,
-        on: d.actor_id == a.id and d.account_id == a.account_id,
+    def actor_active_in_last_month?(%Account{} = account, actor_id) do
+      from(da in DeviceActor,
+        where: da.account_id == ^account.id,
+        where: da.actor_id == ^actor_id,
+        where: da.last_seen_at > ago(1, "month")
+      )
+      |> Safe.unscoped()
+      |> Safe.exists?()
+    end
+
+    def service_account?(%Account{} = account, actor_id) do
+      from(a in Actor,
+        where: a.account_id == ^account.id,
+        where: a.id == ^actor_id,
+        where: a.type == :service_account
+      )
+      |> Safe.unscoped()
+      |> Safe.exists?()
+    end
+
+    def count_monthly_active_actors_by_account(account_ids) do
+      from(da in DeviceActor, as: :device_actors)
+      |> where([device_actors: da], da.account_id in ^account_ids)
+      |> where([device_actors: da], da.last_seen_at > ago(1, "month"))
+      |> join(:inner, [device_actors: da], a in Actor,
+        on: da.actor_id == a.id and da.account_id == a.account_id,
         as: :actor
       )
       |> where([actor: a], a.is_disabled == false)
-      |> where([actor: a], a.type in [:account_user, :account_admin_user])
-      |> select([devices: d], d.actor_id)
-      |> distinct(true)
+      |> where([actor: a], a.type in [:account_user, :account_admin_user, :service_account])
+      |> group_by([device_actors: da], da.account_id)
+      |> select([device_actors: da, actor: a], {
+        da.account_id,
+        %{
+          users: filter(count(da.actor_id, :distinct), a.type != :service_account),
+          service_accounts: filter(count(da.actor_id, :distinct), a.type == :service_account)
+        }
+      })
       |> Safe.unscoped()
-      |> Safe.aggregate(:count)
+      |> Safe.all()
+      |> Map.new()
     end
 
     def count_sites_for_account(account) do

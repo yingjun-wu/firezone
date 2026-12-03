@@ -11,6 +11,13 @@ defmodule PortalWeb.Groups do
 
   @member_page_size 10
 
+  @form_events ~w[validate focus_search blur_search add_member remove_member undo_member_removal create save]
+
+  @selected_group_events ~w[
+    filter_show_members prev_member_page next_member_page delete submit_grant_resource
+    disable_resource_access enable_resource_access remove_resource_access
+  ]
+
   import Ecto.Changeset
 
   alias PortalWeb.Policies.Components, as: PolicyComponents
@@ -27,14 +34,16 @@ defmodule PortalWeb.Groups do
       |> assign(page_title: "Groups", selected_group: nil)
       |> assign_async(:groups_count, fn -> {:ok, %{groups_count: Database.count_groups(subject)}} end)
       |> assign(base_group_assigns(socket))
+      |> assign(groups: [], groups_metadata: %Portal.Repo.OffsetPaginator.Metadata{})
       |> LiveTable.assign_live_table("groups",
         query_module: Database,
         sortable_fields: [
           {:groups, :name},
           {:member_counts, :count}
         ],
-        callback: &handle_groups_update!/2
+        loader: &load_groups/2
       )
+      |> PortalWeb.Live.Helpers.drop_stale_events(&stale_event?/2)
 
     {:ok, socket}
   end
@@ -791,13 +800,9 @@ defmodule PortalWeb.Groups do
     {:noreply, socket}
   end
 
-  def handle_groups_update!(socket, list_opts) do
-    with {:ok, groups, metadata} <- Database.list_groups(socket.assigns.subject, list_opts) do
-      {:ok,
-       assign(socket,
-         groups: groups,
-         groups_metadata: metadata
-       )}
+  defp load_groups(subject, list_opts) do
+    with {:ok, groups, metadata} <- Database.list_groups(subject, list_opts) do
+      {:ok, %{groups: groups, groups_metadata: metadata}}
     end
   end
 
@@ -813,7 +818,7 @@ defmodule PortalWeb.Groups do
           Collections of users.
         </:description>
         <:action>
-          <Navigation.docs_action path="/deploy/groups" />
+          <Navigation.docs_action show_label size="md" path="/deploy/groups" />
           <Form.button
             style="primary"
             icon="ri-add-line"
@@ -836,6 +841,8 @@ defmodule PortalWeb.Groups do
       <div class="flex-1 flex flex-col min-h-0 overflow-hidden">
         <LiveTable.live_table
           id="groups"
+          loading={@loading_by_table_id["groups"]}
+          query_error={@query_error_by_table_id["groups"]}
           rows={@groups}
           row_id={&"group-#{&1.group.id}"}
           row_click={fn row -> ~p"/#{@account}/groups/#{row.group.id}?#{@query_params}" end}
@@ -929,6 +936,10 @@ defmodule PortalWeb.Groups do
       grant_conditions: grant_conditions_state(socket)
     ]
   end
+
+  defp stale_event?(event, %{group_form: %{form: nil}}) when event in @form_events, do: true
+  defp stale_event?(event, %{selected_group: nil}) when event in @selected_group_events, do: true
+  defp stale_event?(_event, _assigns), do: false
 
   defp group_panel_state(overrides \\ []) do
     Map.merge(
@@ -1681,7 +1692,7 @@ defmodule PortalWeb.Groups do
 
       changeset =
         %Portal.Policy{}
-        |> cast(attrs, ~w[group_id resource_id flow_log_uploads_enabled postures]a)
+        |> cast(attrs, ~w[group_id resource_id flow_log_uploads_enabled device_trust postures]a)
         |> validate_required(~w[group_id resource_id]a)
         |> cast_embed(:conditions, with: &Portal.Policies.Condition.changeset/3)
         |> Portal.Policy.changeset()
@@ -1699,6 +1710,7 @@ defmodule PortalWeb.Groups do
         Portal.EmailOTP.AuthProvider,
         Portal.OIDC.AuthProvider,
         Portal.Google.AuthProvider,
+        Portal.GitHub.AuthProvider,
         Portal.Entra.AuthProvider,
         Portal.Okta.AuthProvider
       ]

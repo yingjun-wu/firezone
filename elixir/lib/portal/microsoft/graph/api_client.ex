@@ -286,28 +286,35 @@ defmodule Portal.Microsoft.Graph.APIClient do
       )
     end
 
-    users =
-      successful
-      |> Enum.map(fn response -> response["body"] end)
-      |> Enum.filter(&active_entra_user?/1)
-
-    Logger.debug("Filtered users", count: length(users))
+    # Disabled users are returned too: whether to keep one is the sync's call.
+    users = Enum.map(successful, fn response -> response["body"] end)
 
     {:ok, users}
   end
 
-  defp active_entra_user?(user) do
-    case Map.fetch(user, "accountEnabled") do
-      {:ok, enabled} ->
-        enabled != false
+  @doc """
+  Sends up to 20 GET requests in one JSON batch. Returns each path's response
+  as `%{path => %{"status" => status, "body" => body}}`. Graph base64-encodes
+  a body that is not JSON, such as a photo.
+  """
+  def batch_get(access_token, paths) when is_list(paths) and length(paths) <= 20 do
+    indexed = Enum.with_index(paths, 1)
+    requests = Enum.map(indexed, fn {path, index} -> %{id: Integer.to_string(index), method: "GET", url: path} end)
 
-      :error ->
-        Logger.error("Skipping Entra user with missing accountEnabled field",
-          entra_user_id: Map.get(user, "id", "unknown"),
-          entra_user_email: Map.get(user, "mail", Map.get(user, "userPrincipalName", "unknown"))
-        )
+    case Req.post(
+           "#{endpoint()}/v1.0/$batch",
+           [headers: [{"Authorization", "Bearer #{access_token}"}], json: %{requests: requests}] ++
+             req_opts()
+         ) do
+      {:ok, %Req.Response{status: 200, body: %{"responses" => responses}}} ->
+        by_id = Map.new(responses, &{&1["id"], &1})
+        {:ok, Map.new(indexed, fn {path, index} -> {path, Map.get(by_id, Integer.to_string(index), %{})} end)}
 
-        false
+      {:ok, %Req.Response{} = response} ->
+        {:error, {:batch_request_failed, response.status, response.body}}
+
+      {:error, _reason} = error ->
+        error
     end
   end
 

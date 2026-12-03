@@ -17,11 +17,11 @@ import dev.firezone.android.core.data.TokenStore
 import dev.firezone.android.core.presentation.MainActivity
 import dev.firezone.android.features.auth.PendingAuthSession
 import dev.firezone.android.features.auth.ui.AuthActivity
-import dev.firezone.android.features.session.ui.SessionActivity
 import dev.firezone.android.tunnel.FakeSession
 import dev.firezone.android.tunnel.FakeSessionFactory
 import dev.firezone.android.tunnel.TestRestrictions
 import dev.firezone.android.tunnel.awaitResumed
+import dev.firezone.android.tunnel.awaitTextOnScreen
 import dev.firezone.android.tunnel.finishAllActivities
 import dev.firezone.android.tunnel.grantNotificationPermission
 import dev.firezone.android.tunnel.grantVpnConsent
@@ -77,8 +77,8 @@ class AuthFlowE2eTest {
 
             val session = awaitSession()
             val captured = checkNotNull(attempt.get())
-            assertEquals(captured.token, tokenStore.get())
-            assertEquals(captured.token, session.config.token)
+            assertTrue(captured.isToken(tokenStore.get()))
+            assertEquals(tokenStore.get(), session.config.token)
             assertFalse(pendingAuthSession.hasPendingRequest())
             intended(authTabIntent())
             intended(mainActivityHandoffIntent())
@@ -104,8 +104,8 @@ class AuthFlowE2eTest {
             )
 
             val session = awaitSession()
-            assertEquals(captured.token, tokenStore.get())
-            assertEquals(captured.token, session.config.token)
+            assertTrue(captured.isToken(tokenStore.get()))
+            assertEquals(tokenStore.get(), session.config.token)
             assertFalse(pendingAuthSession.hasPendingRequest())
             intended(authTabIntent())
             intended(mainActivityHandoffIntent())
@@ -123,7 +123,7 @@ class AuthFlowE2eTest {
 
     // Where the handoff lands. A test that returns before it does leaves the launch in flight, and
     // it then arrives after the Hilt component is torn down and takes the whole process with it.
-    private fun awaitSessionScreen() = awaitResumed(SessionActivity::class.java)
+    private fun awaitSessionScreen() = awaitTextOnScreen("Resources")
 
     private fun mainActivityReturnIntent(): Matcher<Intent> =
         allOf(

@@ -2,6 +2,7 @@ defmodule PortalWeb.Components.Navigation do
   use Phoenix.Component
   import Phoenix.Component, except: [link: 1]
   use PortalWeb, :verified_routes
+  alias Phoenix.LiveView.JS
   alias PortalWeb.Components.Core
 
   @doc """
@@ -128,7 +129,7 @@ defmodule PortalWeb.Components.Navigation do
         <.dropdown id="user-menu">
           <:button>
             <span class="sr-only">Open user menu</span>
-            <Core.avatar actor={@subject.actor} size={25} class="rounded-full" />
+            <Core.avatar account={@subject.account} actor={@subject.actor} />
           </:button>
           <:dropdown>
             <.subject_dropdown subject={@subject} />
@@ -158,10 +159,23 @@ defmodule PortalWeb.Components.Navigation do
       <li>
         <.link
           navigate={~p"/#{@subject.account}/settings/profile"}
-          class="block py-2 px-4 text-sm hover:bg-raised hover:text-heading"
+          class="flex items-center gap-2 py-2 px-4 text-sm hover:bg-raised hover:text-heading"
         >
-          Your settings
+          <Core.icon name="ri-settings-3-line" class="w-4 h-4 shrink-0" /> Your settings
         </.link>
+      </li>
+      <li :if={PortalWeb.GettingStarted.offered?(@subject.actor)}>
+        <button
+          id="open-getting-started"
+          type="button"
+          phx-click={
+            JS.dispatch("popover:hide", to: "#user-menu-button")
+            |> JS.push("open", target: "#getting-started")
+          }
+          class="block w-full text-left py-2 px-4 text-sm hover:bg-raised hover:text-heading"
+        >
+          Getting started
+        </button>
       </li>
     </ul>
     <ul class="py-1 text-body" aria-labelledby="user-menu-dropdown">
@@ -274,7 +288,6 @@ defmodule PortalWeb.Components.Navigation do
               current_path={@current_path}
               navigate={~p"/#{@account}/devices"}
               icon="ri-computer-line"
-              badge="NEW"
             >
               Devices
             </.sidebar_item>
@@ -328,9 +341,14 @@ defmodule PortalWeb.Components.Navigation do
         </div>
       </nav>
 
+      <%!-- Getting started guide: its sidebar entry, and the modal it opens --%>
+      <.live_component module={PortalWeb.GettingStarted} id="getting-started" subject={@subject} />
+
       <%!-- Settings --%>
       <div class="border-t border-border py-2 px-2 shrink-0">
-        <% settings_active? = String.contains?(@current_path, "/settings") %>
+        <% settings_active? =
+          String.contains?(@current_path, "/settings") and
+            not String.contains?(@current_path, "/settings/profile") %>
         <.link
           navigate={~p"/#{@account}/settings/account"}
           data-sidebar-nav-item
@@ -354,7 +372,6 @@ defmodule PortalWeb.Components.Navigation do
           >
             Settings
           </span>
-          <Core.new_badge class="ml-auto" data-sidebar-badge />
         </.link>
       </div>
 
@@ -499,14 +516,6 @@ defmodule PortalWeb.Components.Navigation do
         </.settings_tab>
         <.settings_tab
           current_path={@current_path}
-          navigate={~p"/#{@account}/settings/notifications"}
-          tab_path="settings/notifications"
-          icon="ri-notification-fill"
-        >
-          Notifications
-        </.settings_tab>
-        <.settings_tab
-          current_path={@current_path}
           navigate={~p"/#{@account}/settings/authentication"}
           tab_path="settings/authentication"
           icon="ri-key-fill"
@@ -526,7 +535,6 @@ defmodule PortalWeb.Components.Navigation do
           navigate={~p"/#{@account}/settings/device_posture"}
           tab_path="settings/device_posture"
           icon="ri-shield-star-fill"
-          badge="NEW"
         >
           Device Posture
         </.settings_tab>
@@ -559,7 +567,6 @@ defmodule PortalWeb.Components.Navigation do
           navigate={~p"/#{@account}/settings/trust_anchors"}
           tab_path="settings/trust_anchors"
           icon="ri-shield-check-fill"
-          badge="NEW"
         >
           Trust Anchors
         </.settings_tab>
@@ -626,7 +633,7 @@ defmodule PortalWeb.Components.Navigation do
                 </p>
               </div>
               <div class="shrink-0 flex items-center gap-2">
-                <.docs_action path="/audit-logs" />
+                <.docs_action show_label size="md" path="/audit-logs" />
               </div>
             </div>
           </div>
@@ -718,7 +725,11 @@ defmodule PortalWeb.Components.Navigation do
     ~H"""
     <button
       type="button"
-      class="flex mx-3 text-sm bg-neutral-800 rounded-full md:mr-0"
+      class={[
+        "group flex items-center gap-1 mx-3 md:mr-0 p-0.5 pr-1 rounded-full text-sm",
+        "text-body hover:text-heading hover:bg-raised transition-colors",
+        "aria-expanded:bg-raised aria-expanded:text-heading"
+      ]}
       id={"#{@id}-button"}
       phx-hook="Popover"
       data-popover-target-id={"#{@id}-dropdown"}
@@ -726,6 +737,10 @@ defmodule PortalWeb.Components.Navigation do
       data-popover-placement="bottom"
     >
       {render_slot(@button)}
+      <Core.icon
+        name="ri-arrow-down-s-line"
+        class="w-4 h-4 shrink-0 transition-transform group-aria-expanded:rotate-180"
+      />
     </button>
     <div
       class="invisible opacity-0 fixed z-50 my-4 w-56 text-base list-none bg-elevated rounded-sm divide-y divide-border shadow-sm"
@@ -792,22 +807,35 @@ defmodule PortalWeb.Components.Navigation do
 
   ## Examples
 
-    <Navigation.docs_action path="/kb/deploy/gateways">Deploy Gateway(s)</Navigation.docs_action>
+    <Navigation.docs_action path="/deploy/gateways" show_label />
   """
   attr :path, :string, required: true
   attr :fragment, :string, required: false, default: ""
+  attr :show_label, :boolean, default: false
+  attr :size, :string, default: "sm", values: ~w[sm md]
   attr :rest, :global
 
   def docs_action(assigns) do
     ~H"""
     <.link
       title="View documentation for this page"
+      aria-label="View documentation for this page"
+      class={[
+        "inline-flex items-center mr-2 text-body hover:text-heading",
+        @size == "sm" && "gap-1 text-xs",
+        @size == "md" && "gap-1.5 text-sm"
+      ]}
       href={"https://www.firezone.dev/kb#{@path}?utm_source=product##{@fragment}"}
       target="_blank"
       rel="noopener noreferrer"
       {@rest}
     >
-      <Core.icon name="ri-question-line" class="mr-2 w-5 h-5 text-body hover:text-heading" />
+      <Core.icon
+        name="ri-book-open-line"
+        class={["shrink-0", @size == "sm" && "w-3 h-3", @size == "md" && "w-4 h-4"]}
+        aria-hidden="true"
+      />
+      <span :if={@show_label}>Docs</span>
     </.link>
     """
   end

@@ -30,6 +30,15 @@ rec {
   # which keeps the Rust dependency set hash-free.
   craneVendorDir = craneLib.vendorCargoDeps { cargoLock = ../../rust/Cargo.lock; };
 
+  # Cargo vendors only the Rust crate, so mimalloc's C sources need their own store path.
+  mimallocPackage = lib.findFirst (
+    p: p.name == "mimalloc-sys"
+  ) null (lib.importTOML ../../rust/Cargo.lock).package;
+  mimallocSrc = builtins.fetchGit {
+    url = "https://github.com/microsoft/mimalloc";
+    rev = lib.last (lib.splitString "#" mimallocPackage.source);
+  };
+
   # The same vendored sources, re-exported under the layout `cargoSetupHook`
   # expects: it reads the source replacement config from `.cargo/` below the
   # vendor directory, crane writes it to the top level. crane's config names
@@ -45,7 +54,7 @@ rec {
     ln -s ${craneVendorDir}/config.toml $out/.cargo/config.toml
   '';
 
-  # `system_certs` switches phoenix-channel to the platform TLS verifier
+  # `system_certs` switches portal-socket to the platform TLS verifier
   # (NixOS provides roots via security.pki). Frame pointers match the
   # official release builds (rust/.cargo/config.toml, which the derivations
   # delete because its per-target rustflags conflict with buildRustPackage).
@@ -59,6 +68,7 @@ rec {
     RUSTFLAGS = rustflags;
     CARGO_BUILD_TARGET = pkgs.stdenv.hostPlatform.rust.rustcTarget;
     CARGO_PROFILE_RELEASE_STRIP = "false";
+    MIMALLOC_SRC_DIR = mimallocSrc.outPath;
   };
 
   # Common wiring for every Rust derivation here: the vendored sources above
@@ -166,19 +176,12 @@ rec {
       }
     );
 
-  # Current released version of each component we package. Read from the
-  # sentinel comments here (kept in sync by scripts/bump-versions.sh) rather
-  # than from Cargo.toml, whose `version` tracks the next, in-development
-  # release.
+  # Match the crate versions being built, including release drafts. The
+  # current-version markers track the previous release until the version bump.
   versions = {
-    # mark:current-gateway-version
-    gateway = "1.6.2";
-
-    # mark:current-headless-version
-    headless = "1.5.13";
-
-    # mark:current-gui-version
-    gui = "1.5.18";
+    gateway = (lib.importTOML ../../rust/gateway/Cargo.toml).package.version;
+    headless = (lib.importTOML ../../rust/headless-client/Cargo.toml).package.version;
+    gui = (lib.importTOML ../../rust/gui-client/client/Cargo.toml).package.version;
   };
 
   meta = {

@@ -252,24 +252,34 @@ defmodule PortalWeb.Components.Page do
   attr :autofocus, :boolean, default: false
 
   def account_slug_form(assigns) do
+    {scheme, host} = portal_base_url()
+    assigns = assign(assigns, scheme: scheme, host: host)
+
     ~H"""
     <div class="rounded border border-border bg-raised p-4">
       <p class="text-xs font-semibold text-body mb-3">
-        Enter your organization's account slug or ID below
+        Your organization's sign-in URL
       </p>
       <.form :let={f} for={%{}} action={@action}>
-        <div class="flex gap-2">
-          <input
-            type="text"
-            name={f[:account_id_or_slug].name}
-            placeholder="e.g. acme_corp"
-            autofocus={@autofocus}
-            required
-            class="flex-1 px-3 py-2 text-sm rounded border bg-input border-input-border text-heading outline-none focus:border-border-focus focus:ring-1 focus:ring-border-focus/30 transition-colors placeholder:text-subtle"
-          />
+        <div class="flex flex-col sm:flex-row gap-2">
+          <label class="flex flex-1 min-w-0 items-center rounded border bg-input border-input-border cursor-text focus-within:border-border-focus focus-within:ring-1 focus-within:ring-border-focus/30 transition-colors">
+            <span id="account-slug-host" class="shrink-0 pl-3 text-sm text-subtle whitespace-nowrap select-none">
+              <span class="hidden sm:inline">{@scheme}://</span>{@host}/
+            </span>
+            <input
+              type="text"
+              name={f[:account_id_or_slug].name}
+              placeholder="acme_corp"
+              aria-label="Organization sign-in URL"
+              aria-describedby="account-slug-host"
+              autofocus={@autofocus}
+              required
+              class="flex-1 w-full min-w-0 pl-0 pr-3 py-2 text-sm bg-transparent border-0 text-heading outline-none focus:outline-none focus:ring-0 placeholder:text-subtle"
+            />
+          </label>
           <button
             type="submit"
-            class="px-4 py-2 rounded text-sm font-semibold bg-brand text-white hover:bg-brand-dark transition-colors whitespace-nowrap"
+            class="w-full sm:w-auto px-4 py-2 rounded text-sm font-semibold bg-brand text-white hover:bg-brand-dark transition-colors whitespace-nowrap"
           >
             Continue →
           </button>
@@ -277,6 +287,17 @@ defmodule PortalWeb.Components.Page do
       </.form>
     </div>
     """
+  end
+
+  # The portal's public URL as people see it in the address bar, split into the scheme and the
+  # rest, e.g. {"https", "app.firezone.dev"}. Uses the configured URL rather than the request,
+  # since the portal sits behind a proxy.
+  defp portal_base_url do
+    case PortalWeb.Endpoint.struct_url() do
+      %URI{scheme: "https", host: host, port: port} when port in [nil, 443] -> {"https", host}
+      %URI{scheme: "http", host: host, port: port} when port in [nil, 80] -> {"http", host}
+      %URI{scheme: scheme, host: host, port: port} -> {scheme, "#{host}:#{port}"}
+    end
   end
 
   @doc """
@@ -287,12 +308,17 @@ defmodule PortalWeb.Components.Page do
   """
   attr :account, :any, required: true
   attr :href, :string, required: true
+  attr :arrow, :boolean, default: true, doc: "whether to show the chevron on the right"
+  attr :class, :any, default: nil
 
   def account_button(assigns) do
     ~H"""
     <a
       href={@href}
-      class="w-full flex items-center gap-3 px-4 py-3 rounded border-2 border-border bg-surface hover:border-brand hover:shadow-sm transition-all duration-150 group"
+      class={[
+        "w-full flex items-center gap-3 px-4 py-3 rounded border-2 border-border bg-surface hover:border-brand hover:shadow-sm transition-all duration-150 group",
+        @class
+      ]}
     >
       <div class="w-9 h-9 rounded bg-brand/10 flex items-center justify-center shrink-0 group-hover:bg-brand/20 transition-colors">
         <span class="text-sm font-bold text-brand">
@@ -306,6 +332,7 @@ defmodule PortalWeb.Components.Page do
         <p class="text-xs text-subtle truncate">{@account.slug}</p>
       </div>
       <Core.icon
+        :if={@arrow}
         name="ri-arrow-right-s-line"
         class="w-5.5 h-5.5 text-subtle group-hover:text-brand group-hover:translate-x-0.5 transition-all shrink-0"
       />
@@ -415,5 +442,153 @@ defmodule PortalWeb.Components.Page do
       </div>
     </div>
     """
+  end
+
+  @doc """
+  The Firezone Cloud region this portal keeps its data in, or `:on_prem`.
+  """
+  def data_residency_region, do: Portal.Config.fetch_env!(:portal, :data_residency_region)
+
+  def data_residency_name(:us), do: "United States"
+  def data_residency_name(:eu), do: "European Union"
+
+  # The primary database and its read replica, from the db workspaces in the
+  # infra repository.
+  def data_residency_locations(:us), do: [{"Iowa", "United States"}, {"Arizona", "United States"}]
+  def data_residency_locations(:eu), do: [{"Gävle", "Sweden"}, {"Paris", "France"}]
+
+  def other_region(:us), do: :eu
+  def other_region(:eu), do: :us
+
+  @doc """
+  The flag of a data residency region, drawn inline so it looks the same on
+  every platform (Windows has no flag emoji).
+  """
+  attr :region, :atom, required: true
+  attr :class, :string, default: "w-5 h-auto"
+
+  def residency_flag(%{region: :us} = assigns) do
+    ~H"""
+    <svg
+      class={["shrink-0 rounded-[2px]", @class]}
+      viewBox="0 0 19 10"
+      role="img"
+      aria-label="United States flag"
+    >
+      <rect width="19" height="10" fill="#b22234" />
+      <path
+        d="M0 1.15h19M0 2.69h19M0 4.23h19M0 5.77h19M0 7.31h19M0 8.85h19"
+        stroke="#fff"
+        stroke-width="0.77"
+      />
+      <rect width="7.6" height="5.38" fill="#3c3b6e" />
+    </svg>
+    """
+  end
+
+  def residency_flag(%{region: :eu} = assigns) do
+    ~H"""
+    <svg
+      class={["shrink-0 rounded-[2px]", @class]}
+      viewBox="0 0 30 20"
+      role="img"
+      aria-label="European Union flag"
+    >
+      <rect width="30" height="20" fill="#003399" />
+      <circle
+        :for={i <- 0..11}
+        cx="15"
+        cy="4"
+        r="0.9"
+        fill="#ffcc00"
+        transform={"rotate(#{i * 30} 15 10)"}
+      />
+    </svg>
+    """
+  end
+
+  @firezone_cloud_urls %{us: "https://app.firezone.dev", eu: "https://eu.app.firezone.dev"}
+  @firezone_api_urls %{us: "wss://api.firezone.dev", eu: "wss://eu.api.firezone.dev"}
+
+  @doc "The admin portal URL of a Firezone Cloud region."
+  def portal_url(region), do: Map.fetch!(@firezone_cloud_urls, region)
+
+  @doc "The control plane API URL of a Firezone Cloud region."
+  def api_url(region), do: Map.fetch!(@firezone_api_urls, region)
+
+  @doc "The portal URL of a Firezone Cloud region, by atom or by its name in the slug registry."
+  @spec cloud_url(atom() | String.t()) :: {:ok, String.t()} | :error
+  def cloud_url("us"), do: cloud_url(:us)
+  def cloud_url("eu"), do: cloud_url(:eu)
+  def cloud_url(region) when is_atom(region), do: Map.fetch(@firezone_cloud_urls, region)
+  def cloud_url(_region), do: :error
+
+  @doc """
+  Whether this portal is the production Firezone Cloud portal for its region,
+  rather than staging or a local portal configured with the same region.
+  """
+  def firezone_cloud?(region) do
+    case Map.fetch(@firezone_cloud_urls, region) do
+      {:ok, url} ->
+        URI.parse(url).host ==
+          URI.parse(Portal.Config.get_env(:portal, :web_external_url) || "").host
+
+      :error ->
+        false
+    end
+  end
+
+  @doc """
+  Shows which region the portal keeps its data in, at the bottom of the sign in
+  pages. The Firezone Cloud portals also link to the other region's portal, at
+  the same page unless the page belongs to an account. On-prem portals show
+  nothing.
+  """
+  attr :path, :string, default: nil, doc: "The current path and query string"
+
+  def data_residency_footer(assigns) do
+    region = data_residency_region()
+
+    assigns =
+      assigns
+      |> assign(:region, region)
+      |> assign(:show_other_region, firezone_cloud?(region))
+
+    ~H"""
+    <p
+      :if={@region != :on_prem}
+      id="data-residency"
+      class="flex flex-wrap items-center justify-center gap-1.5 mt-6 text-xs text-showcase-text/70 lg:text-subtle"
+    >
+      <.residency_flag region={@region} class="w-5 h-auto" />
+      <span>Cloud region: <strong>{data_residency_name(@region)}</strong></span>
+      <span :if={@show_other_region} aria-hidden="true">&middot;</span>
+      <a
+        :if={@show_other_region}
+        id="other-region-portal"
+        href={other_region_portal_url(@region, @path)}
+        class="hover:underline"
+      >
+        Go to the {other_region_short_name(@region)} portal &rarr;
+      </a>
+    </p>
+    """
+  end
+
+  defp other_region_short_name(:us), do: "EU"
+  defp other_region_short_name(:eu), do: "US"
+
+  defp other_region_portal_url(region, path) do
+    base = Map.fetch!(@firezone_cloud_urls, other_region(region))
+
+    if path && not account_scoped?(path), do: base <> path, else: base
+  end
+
+  # Accounts live in one region, so their pages don't exist in the other one.
+  defp account_scoped?(path) do
+    case Phoenix.Router.route_info(PortalWeb.Router, "GET", URI.parse(path).path, nil) do
+      %{path_params: path_params} -> Map.has_key?(path_params, "account_id_or_slug")
+      :error -> true
+    end
   end
 end

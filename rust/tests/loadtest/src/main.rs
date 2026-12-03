@@ -51,7 +51,7 @@ mod util;
 mod websocket;
 
 use crate::config::{HttpConfig, TcpConfig, TestType, TurnConfig, WebsocketConfig};
-use anyhow::Context as _;
+use anyhow::{Context as _, Result};
 use clap::{Parser, Subcommand};
 use config::LoadTestConfig;
 use rand::rngs::StdRng;
@@ -112,7 +112,7 @@ enum Commands {
 async fn main() {
     init_logging();
 
-    rustls::crypto::ring::default_provider()
+    rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .expect("Calling `install_default` only once per process should always succeed");
 
@@ -125,7 +125,7 @@ async fn main() {
     }
 }
 
-async fn try_main() -> anyhow::Result<()> {
+async fn try_main() -> Result<()> {
     let cli = Cli::parse();
 
     if cli.dump_config {
@@ -179,7 +179,7 @@ async fn try_main() -> anyhow::Result<()> {
 ///
 /// An explicitly-specified `--config` must exist; the default file is used only
 /// if it happens to be present.
-fn load_optional_config(explicit: Option<&Path>) -> anyhow::Result<Option<LoadTestConfig>> {
+fn load_optional_config(explicit: Option<&Path>) -> Result<Option<LoadTestConfig>> {
     match explicit {
         Some(path) => Ok(Some(LoadTestConfig::load(path)?)),
         None => {
@@ -205,7 +205,7 @@ async fn run_random(
     config: Option<LoadTestConfig>,
     selector: &mut TestSelector,
     seed: u64,
-) -> anyhow::Result<()> {
+) -> Result<()> {
     let config = config.context(
         "No config file found; create a loadtest.toml file or specify one with --config",
     )?;

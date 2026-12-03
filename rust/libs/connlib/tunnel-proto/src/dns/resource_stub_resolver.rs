@@ -1,6 +1,9 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    cmp::Ordering,
+    collections::{BTreeSet, HashMap, VecDeque, hash_map::Entry},
+    hash::{Hash, Hasher},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    sync::Arc,
 };
 
 use connlib_model::{IpStack, ResourceId};
@@ -8,13 +11,14 @@ use dns_types::{
     DomainName, DomainNameRef, OwnedRecordData, Query, RecordType, Response, ResponseBuilder,
     ResponseCode,
 };
+use fast_random_state::FastRandomState;
 use itertools::Itertools as _;
 use logging::err_with_src;
-use smallvec::SmallVec;
 
 use crate::{
     client::IpProvider,
     dns::pattern::{Candidate, Pattern},
+    p2p_control::dns_resource_nat::ProxyIps,
 };
 
 /// The DNS over HTTPS canary domain used by Firefox to check whether DoH can be enabled by default.
@@ -35,7 +39,13 @@ const REVERSE_DNS_ADDRESS_V4: &str = "in-addr";
 const REVERSE_DNS_ADDRESS_V6: &str = "ip6";
 
 pub struct ResourceStubResolver {
-    fqdn_to_ips: BTreeMap<dns_types::DomainName, (ProxyIps, BTreeSet<(Pattern, ResourceId)>)>,
+    fqdn_to_ips: HashMap<
+        dns_types::DomainName,
+        (DnsResourceDomain, ProxyIps, BTreeSet<(Pattern, ResourceId)>),
+        FastRandomState,
+    >,
+    /// Only ever advanced so that an id is never reused for a different domain.
+    next_domain_id: DnsResourceDomainId,
     ips_to_fqdn: HashMap<IpAddr, dns_types::DomainName>,
     ip_provider: IpProvider,
     /// All DNS resources we know about, sorted by their glob pattern.
@@ -43,6 +53,75 @@ pub struct ResourceStubResolver {
     search_domain: Option<DomainName>,
 
     events: VecDeque<Event>,
+}
+
+/// A domain that the [`ResourceStubResolver`] has resolved for a DNS resource.
+///
+/// The resolver creates exactly one per name and never reuses an id,
+/// so equality, ordering and hashing only consider the id.
+#[derive(Clone, derive_more::Display, derive_more::Debug)]
+#[display("{name}")]
+#[debug("{name} (#{})", id.0)]
+pub(crate) struct DnsResourceDomain {
+    id: DnsResourceDomainId,
+    name: Arc<DomainName>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct DnsResourceDomainId(u64);
+
+impl DnsResourceDomainId {
+    /// Returns this id and advances `self` to the next one.
+    fn take(&mut self) -> Self {
+        let id = *self;
+        self.0 += 1;
+
+        id
+    }
+}
+
+impl DnsResourceDomain {
+    pub(crate) fn name(&self) -> &DomainName {
+        &self.name
+    }
+
+    pub(crate) fn id(&self) -> DnsResourceDomainId {
+        self.id
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(id: u64, name: DomainName) -> Self {
+        Self {
+            id: DnsResourceDomainId(id),
+            name: Arc::new(name),
+        }
+    }
+}
+
+impl PartialEq for DnsResourceDomain {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl Eq for DnsResourceDomain {}
+
+impl Hash for DnsResourceDomain {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.id.hash(state);
+    }
+}
+
+impl PartialOrd for DnsResourceDomain {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for DnsResourceDomain {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.id.cmp(&other.id)
+    }
 }
 
 /// Tells the Client how to reply to a single DNS query
@@ -74,36 +153,10 @@ pub(crate) struct AddResourceResult {
 
 #[derive(Debug)]
 pub(crate) struct DnsResourceRoute {
-    pub domain: DomainName,
+    pub domain: DnsResourceDomain,
     pub pattern: Pattern,
     pub resource_id: ResourceId,
-    pub proxy_ips: SmallVec<[IpAddr; 8]>,
-}
-
-struct ProxyIps {
-    ipv4: SmallVec<[IpAddr; 4]>,
-    ipv6: SmallVec<[IpAddr; 4]>,
-}
-
-impl ProxyIps {
-    fn new(ips: Vec<IpAddr>) -> Self {
-        let (ipv4, ipv6): (SmallVec<_>, SmallVec<_>) = ips.into_iter().partition(IpAddr::is_ipv4);
-
-        Self { ipv4, ipv6 }
-    }
-
-    fn for_stack(&self, ip_stack: IpStack) -> SmallVec<[IpAddr; 8]> {
-        let mut ips = SmallVec::<[IpAddr; 8]>::new();
-
-        if ip_stack.supports_ipv4() {
-            ips.extend_from_slice(&self.ipv4);
-        }
-        if ip_stack.supports_ipv6() {
-            ips.extend_from_slice(&self.ipv6);
-        }
-
-        ips
-    }
+    pub proxy_ips: ProxyIps,
 }
 
 impl Default for ResourceStubResolver {
@@ -115,40 +168,37 @@ impl Default for ResourceStubResolver {
 impl ResourceStubResolver {
     pub(crate) fn new(records: BTreeSet<DnsResourceRecord>) -> Self {
         let mut ips_to_fqdn = HashMap::default();
-        let mut fqdn_to_ips = BTreeMap::default();
+        let mut fqdn_to_ips = HashMap::default();
+        let mut next_domain_id = DnsResourceDomainId::default();
         let mut ip_provider = IpProvider::for_resources();
 
         if !records.is_empty() {
             tracing::info!(count = %records.len(), "Re-seeding records for DNS resources");
 
-            let num_ip4_records = records
-                .iter()
-                .flat_map(|r| &r.ips)
-                .filter(|ip| ip.is_ipv4())
-                .count();
-            let num_ip6_records = records
-                .iter()
-                .flat_map(|r| &r.ips)
-                .filter(|ip| ip.is_ipv6())
-                .count();
+            // Advance IP provider to make sure future addresses are unique.
+            for _ in &records {
+                let _ = ip_provider.get_proxy_ips();
+            }
 
             for record in records {
-                let ips = ProxyIps::new(record.ips);
+                let ips = record.ips;
 
-                for ip in ips.for_stack(IpStack::Dual) {
+                for ip in ips.iter() {
                     ips_to_fqdn.insert(ip, record.domain.clone());
                 }
 
-                fqdn_to_ips.insert(record.domain, (ips, record.resources));
-            }
+                let domain = DnsResourceDomain {
+                    id: next_domain_id.take(),
+                    name: Arc::new(record.domain.clone()),
+                };
 
-            // Advance IP provider to make sure future addresses are unique.
-            let _ = ip_provider.get_n_ipv4(num_ip4_records);
-            let _ = ip_provider.get_n_ipv6(num_ip6_records);
+                fqdn_to_ips.insert(record.domain, (domain, ips, record.resources));
+            }
         }
 
         ResourceStubResolver {
             fqdn_to_ips,
+            next_domain_id,
             ips_to_fqdn,
             ip_provider,
             dns_resources: Default::default(),
@@ -159,11 +209,10 @@ impl ResourceStubResolver {
 
     pub(crate) fn resolved_resources(
         &self,
-    ) -> impl Iterator<Item = (&dns_types::DomainName, &ResourceId, SmallVec<[IpAddr; 8]>)> + '_
-    {
+    ) -> impl Iterator<Item = (&DnsResourceDomain, &ResourceId, ProxyIps)> + '_ {
         self.fqdn_to_ips
-            .iter()
-            .flat_map(move |(domain, (ips, resources))| {
+            .values()
+            .flat_map(move |(domain, ips, resources)| {
                 resources.iter().filter_map(move |(pattern, rid)| {
                     let ips = self.ips_for_resource(ips, pattern, rid)?;
 
@@ -172,12 +221,18 @@ impl ResourceStubResolver {
             })
     }
 
+    pub(crate) fn resolved_domain(&self, name: &DomainName) -> Option<DnsResourceDomain> {
+        let (domain, _, _) = self.fqdn_to_ips.get(name)?;
+
+        Some(domain.clone())
+    }
+
     fn ips_for_resource(
         &self,
         ips: &ProxyIps,
         pattern: &Pattern,
         rid: &ResourceId,
-    ) -> Option<SmallVec<[IpAddr; 8]>> {
+    ) -> Option<ProxyIps> {
         let resource = self
             .dns_resources
             .iter()
@@ -211,7 +266,7 @@ impl ResourceStubResolver {
         self.dns_resources.insert(resource.clone());
 
         let mut records_changed = false;
-        for (domain, (_, resources)) in &mut self.fqdn_to_ips {
+        for (domain, (_, _, resources)) in &mut self.fqdn_to_ips {
             for _ in resources.extract_if(.., |(pattern, rid)| {
                 *rid == id && pattern != &resource.pattern
             }) {
@@ -225,9 +280,9 @@ impl ResourceStubResolver {
         let assignment = (resource.pattern.clone(), resource.id);
         let routes = if is_new {
             self.fqdn_to_ips
-                .iter()
-                .filter(|(_, (_, resources))| resources.contains(&assignment))
-                .map(|(domain, (ips, _))| DnsResourceRoute {
+                .values()
+                .filter(|(_, _, resources)| resources.contains(&assignment))
+                .map(|(domain, ips, _)| DnsResourceRoute {
                     domain: domain.clone(),
                     pattern: resource.pattern.clone(),
                     resource_id: resource.id,
@@ -250,7 +305,7 @@ impl ResourceStubResolver {
             drop(r)
         }
         let mut changed = false;
-        for (_, resources) in self.fqdn_to_ips.values_mut() {
+        for (_, _, resources) in self.fqdn_to_ips.values_mut() {
             let before = resources.len();
             resources.retain(|(_, rid)| *rid != id);
             changed |= resources.len() != before;
@@ -307,18 +362,26 @@ impl ResourceStubResolver {
     ) -> (Vec<IpAddr>, Vec<DnsResourceRoute>) {
         let mut records_changed = false;
 
-        let (ips, assigned_resources) = self.fqdn_to_ips.entry(fqdn.clone()).or_insert_with(|| {
-            let mut ips = Vec::with_capacity(8);
-            ips.extend(self.ip_provider.get_n_ipv4(4));
-            ips.extend(self.ip_provider.get_n_ipv6(4));
+        let (domain, ips, assigned_resources) = match self.fqdn_to_ips.entry(fqdn.clone()) {
+            Entry::Occupied(o) => o.into_mut(),
+            Entry::Vacant(v) => {
+                let Some(ips) = self.ip_provider.get_proxy_ips() else {
+                    return (Vec::new(), Vec::new());
+                };
 
-            tracing::debug!(domain = %fqdn, ?ips, "Assigning proxy IPs");
+                let domain = DnsResourceDomain {
+                    id: self.next_domain_id.take(),
+                    name: Arc::new(fqdn.clone()),
+                };
 
-            records_changed = true;
+                tracing::debug!(domain = %fqdn, ?ips, "Assigning proxy IPs");
 
-            (ProxyIps::new(ips), BTreeSet::default())
-        });
-        for ip in ips.for_stack(IpStack::Dual) {
+                records_changed = true;
+
+                v.insert((domain, ips, BTreeSet::default()))
+            }
+        };
+        for ip in ips.iter() {
             self.ips_to_fqdn.insert(ip, fqdn.clone());
         }
         let routes = resources
@@ -328,7 +391,7 @@ impl ResourceStubResolver {
                 records_changed |= is_new;
 
                 is_new.then(|| DnsResourceRoute {
-                    domain: fqdn.clone(),
+                    domain: domain.clone(),
                     pattern: resource.pattern,
                     resource_id: resource.id,
                     proxy_ips: ips.for_stack(resource.ip_stack),
@@ -336,7 +399,7 @@ impl ResourceStubResolver {
             })
             .collect();
 
-        let ips = ips.for_stack(IpStack::Dual).into_vec();
+        let ips = ips.iter().collect();
 
         if records_changed {
             self.events.push_back(Event::RecordsChanged(self.records()));
@@ -464,10 +527,10 @@ impl ResourceStubResolver {
     fn records(&self) -> BTreeSet<DnsResourceRecord> {
         self.fqdn_to_ips
             .iter()
-            .map(|(name, (ips, resources))| DnsResourceRecord {
+            .map(|(name, (_, ips, resources))| DnsResourceRecord {
                 domain: name.clone(),
                 resources: resources.clone(),
-                ips: ips.for_stack(IpStack::Dual).into_vec(),
+                ips: *ips,
             })
             .collect()
     }
@@ -482,7 +545,7 @@ pub enum Event {
 pub struct DnsResourceRecord {
     pub domain: DomainName,
     pub resources: BTreeSet<(Pattern, ResourceId)>,
-    pub ips: Vec<IpAddr>,
+    pub ips: ProxyIps,
 }
 
 pub(crate) fn reverse_dns_addr(name: &str) -> Option<IpAddr> {
@@ -610,6 +673,9 @@ mod tests {
     #[test_case("app.example.com", "app.example.com"; "matches literal domain")]
     #[test_case("*?*.example.com", "app.example.com"; "mix of * and ?")]
     #[test_case("app.**.web.**.example.com", "app.web.example.com"; "multiple double star within domain")]
+    #[test_case("*.Example.com", "example.com"; "single star matches root domain case-insensitively")]
+    #[test_case("*.example.com", "EXAMPLE.com"; "single star matches uppercase root domain")]
+    #[test_case("**.Example.com", "foo.EXAMPLE.com"; "double star matches case-insensitively")]
 
     fn domain_pattern_matches(pattern: &str, domain: &str) {
         let pattern = Pattern::new(pattern).unwrap();
@@ -637,17 +703,17 @@ mod tests {
         let domain = "db.example.com".parse::<DomainName>().unwrap();
         let original = ResourceId::from_u128(1);
         let added = ResourceId::from_u128(2);
-        let proxy_ip: IpAddr = "100.96.0.1".parse().unwrap();
+        let proxy_ips = ProxyIps::for_test();
         let mut resolver = ResourceStubResolver::new(BTreeSet::from([DnsResourceRecord {
             domain: domain.clone(),
             resources: BTreeSet::from([(Pattern::new("db.example.com").unwrap(), original)]),
-            ips: vec![proxy_ip],
+            ips: proxy_ips,
         }]));
         resolver.add_resource(original, "db.example.com".into(), IpStack::Dual);
         let result = resolver.add_resource(added, "*.example.com".into(), IpStack::Dual);
         assert_eq!(result.routes.len(), 1);
-        assert_eq!(result.routes[0].proxy_ips.as_slice(), &[proxy_ip]);
-        assert_eq!(result.routes[0].domain, domain);
+        assert_eq!(result.routes[0].proxy_ips, proxy_ips);
+        assert_eq!(result.routes[0].domain.name(), &domain);
         assert_eq!(resolver.resolved_resources().map(|(_, id, _)| *id).collect_vec(), vec![original, added]);
         assert!(matches!(resolver.poll_event(), Some(Event::RecordsChanged(_))));
         assert!(resolver.add_resource(added, "*.example.com".into(), IpStack::Dual).routes.is_empty());
@@ -782,16 +848,7 @@ mod tests {
                 Pattern::new("example.com").unwrap(),
                 ResourceId::from_u128(1),
             )]),
-            ips: vec![
-                IpAddr::from(Ipv4Addr::new(100, 96, 0, 1)),
-                IpAddr::from(Ipv4Addr::new(100, 96, 0, 2)),
-                IpAddr::from(Ipv4Addr::new(100, 96, 0, 3)),
-                IpAddr::from(Ipv4Addr::new(100, 96, 0, 4)),
-                IpAddr::from(Ipv6Addr::new(0xfd00, 0x2021, 0x1111, 0x8000, 0, 0, 0, 0)),
-                IpAddr::from(Ipv6Addr::new(0xfd00, 0x2021, 0x1111, 0x8000, 0, 0, 0, 1)),
-                IpAddr::from(Ipv6Addr::new(0xfd00, 0x2021, 0x1111, 0x8000, 0, 0, 0, 2)),
-                IpAddr::from(Ipv6Addr::new(0xfd00, 0x2021, 0x1111, 0x8000, 0, 0, 0, 3)),
-            ],
+            ips: ProxyIps::for_test(),
         }]));
 
         resolver.add_resource(
@@ -817,11 +874,10 @@ mod tests {
     fn reconciles_stale_cached_assignment_with_current_resource_address() {
         let domain = "db.example.com".parse::<DomainName>().unwrap();
         let resource_id = ResourceId::from_u128(1);
-        let proxy_ip = IpAddr::from(Ipv4Addr::new(100, 96, 0, 1));
         let mut resolver = ResourceStubResolver::new(BTreeSet::from([DnsResourceRecord {
             domain: domain.clone(),
             resources: BTreeSet::from([(Pattern::new("db.example.com").unwrap(), resource_id)]),
-            ips: vec![proxy_ip],
+            ips: ProxyIps::for_test(),
         }]));
 
         resolver.add_resource(resource_id, "other.example.com".to_owned(), IpStack::Dual);
@@ -832,7 +888,7 @@ mod tests {
             BTreeSet::from([DnsResourceRecord {
                 domain,
                 resources: BTreeSet::new(),
-                ips: vec![proxy_ip],
+                ips: ProxyIps::for_test(),
             }])
         );
     }
@@ -864,16 +920,7 @@ mod tests {
                     Pattern::new("example.com").unwrap(),
                     ResourceId::from_u128(1),
                 )]),
-                ips: vec![
-                    IpAddr::from(Ipv4Addr::new(100, 96, 0, 1)),
-                    IpAddr::from(Ipv4Addr::new(100, 96, 0, 2)),
-                    IpAddr::from(Ipv4Addr::new(100, 96, 0, 3)),
-                    IpAddr::from(Ipv4Addr::new(100, 96, 0, 4)),
-                    IpAddr::from(Ipv6Addr::new(0xfd00, 0x2021, 0x1111, 0x8000, 0, 0, 0, 0)),
-                    IpAddr::from(Ipv6Addr::new(0xfd00, 0x2021, 0x1111, 0x8000, 0, 0, 0, 1)),
-                    IpAddr::from(Ipv6Addr::new(0xfd00, 0x2021, 0x1111, 0x8000, 0, 0, 0, 2)),
-                    IpAddr::from(Ipv6Addr::new(0xfd00, 0x2021, 0x1111, 0x8000, 0, 0, 0, 3)),
-                ]
+                ips: ProxyIps::for_test()
             }])
         )
     }

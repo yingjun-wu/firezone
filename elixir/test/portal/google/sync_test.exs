@@ -77,7 +77,6 @@ defmodule Portal.Google.SyncTest do
       # Set up test configuration for API client. Use a process-scoped override
       # (via Portal.Config.put_env_override) instead of Application.put_env so
       # that concurrent async tests don't clobber each other's global config.
-      original_log_level = Logger.level()
 
       test_config = [
         endpoint: "https://test.googleapis.com",
@@ -99,15 +98,11 @@ defmodule Portal.Google.SyncTest do
       ]
 
       Portal.Config.put_env_override(:portal, APIClient, test_config)
-      Logger.configure(level: :debug)
+      Logger.put_process_level(self(), :debug)
 
       # Set up default stub
       Req.Test.stub(APIClient, fn conn ->
         Req.Test.json(conn, %{"error" => "not mocked"})
-      end)
-
-      on_exit(fn ->
-        Logger.configure(level: original_log_level)
       end)
 
       :ok
@@ -260,6 +255,68 @@ defmodule Portal.Google.SyncTest do
       actor = Repo.get_by!(Portal.Actor, id: actor.id)
       assert actor.name == "New Name"
       assert actor.email == "new@example.com"
+    end
+
+    test "writes the directory photo URL to directory_picture and leaves picture alone" do
+      account = account_fixture()
+      directory = google_directory_fixture(account: account, domain: "example.com")
+      base_directory = Repo.get_by!(Portal.Directory, id: directory.id, account_id: account.id)
+      actor = Portal.ActorFixtures.actor_fixture(account: account, email: "user@example.com")
+
+      identity =
+        Portal.IdentityFixtures.identity_fixture(
+          account: account,
+          actor: actor,
+          directory: base_directory,
+          issuer: Sync.issuer(),
+          idp_id: "user1",
+          email: "user@example.com",
+          picture: "https://lh3.googleusercontent.com/a/sign-in-photo"
+        )
+
+      Req.Test.expect(APIClient, fn conn ->
+        assert conn.request_path == "/token"
+        Req.Test.json(conn, %{"access_token" => "test_token", "expires_in" => 3600})
+      end)
+
+      Req.Test.expect(APIClient, fn conn ->
+        assert String.contains?(conn.request_path, "/groups")
+        Req.Test.json(conn, %{"groups" => [%{"id" => "group1", "name" => "DevOps", "email" => "devops@example.com"}]})
+      end)
+
+      Req.Test.expect(APIClient, fn conn ->
+        assert String.contains?(conn.request_path, "/orgunits")
+        Req.Test.json(conn, %{
+          "organizationUnits" => [
+            %{"orgUnitId" => "ou1", "name" => "Engineering", "orgUnitPath" => "/Engineering"}
+          ]
+        })
+      end)
+
+      Req.Test.expect(APIClient, fn conn ->
+        assert String.contains?(conn.request_path, "/users")
+
+        Req.Test.json(conn, %{
+          "users" => [
+            active_google_user(%{
+              "id" => "user1",
+              "primaryEmail" => "user@example.com",
+              "thumbnailPhotoUrl" => "https://www.google.com/s2/photos/private/thumbnail"
+            })
+          ]
+        })
+      end)
+
+      Req.Test.expect(APIClient, fn conn ->
+        assert String.contains?(conn.request_path, "/groups/group1/members")
+        Req.Test.json(conn, %{"members" => [%{"id" => "user1", "type" => "USER", "email" => "user@example.com"}]})
+      end)
+
+      assert :ok = perform_job(Sync, %{"account_id" => directory.account_id, "directory_id" => directory.id})
+
+      identity = Repo.get_by!(Portal.ExternalIdentity, account_id: account.id, id: identity.id)
+      assert identity.picture == "https://lh3.googleusercontent.com/a/sign-in-photo"
+      assert identity.directory_picture == "https://www.google.com/s2/photos/private/thumbnail"
     end
 
     test "performs successful sync with groups, org units, and user identity sync" do
@@ -818,13 +875,14 @@ defmodule Portal.Google.SyncTest do
       assert hd(new_identities).idp_id == "new_user"
     end
 
-    test "skips suspended and archived users and removes their stale identities" do
+    test "disables inactive users the directory created and removes the others" do
       account = account_fixture()
       directory = google_directory_fixture(account: account, domain: "example.com")
 
-      for {email, idp_id} <- [
-            {"suspended@example.com", "suspended_user"},
-            {"archived@example.com", "archived_user"}
+      # The directory created the suspended user's actor but not the archived one's.
+      for {email, idp_id, created_by} <- [
+            {"suspended@example.com", "suspended_user", directory.id},
+            {"archived@example.com", "archived_user", nil}
           ] do
         {:ok, actor} =
           %Portal.Actor{
@@ -832,7 +890,7 @@ defmodule Portal.Google.SyncTest do
             account_id: account.id,
             email: email,
             name: email,
-            created_by_directory_id: directory.id
+            created_by_directory_id: created_by
           }
           |> Repo.insert()
 
@@ -897,16 +955,19 @@ defmodule Portal.Google.SyncTest do
       assert :ok = perform_job(Sync, %{"account_id" => directory.account_id, "directory_id" => directory.id})
 
       identities = Repo.all(Portal.ExternalIdentity)
-      assert Enum.map(identities, & &1.email) == ["active@example.com"]
+      assert Enum.sort(Enum.map(identities, & &1.email)) == ["active@example.com", "suspended@example.com"]
 
-      memberships = Repo.all(Portal.Membership)
-      assert length(memberships) == 1
+      suspended = Repo.get_by!(Portal.Actor, email: "suspended@example.com")
+      assert suspended.is_disabled
+      assert suspended.disabled_by_directory_id == directory.id
+      assert Repo.get_by(Portal.Membership, actor_id: suspended.id)
 
-      refute Repo.get_by(Portal.Actor, email: "suspended@example.com")
-      refute Repo.get_by(Portal.Actor, email: "archived@example.com")
+      archived = Repo.get_by!(Portal.Actor, email: "archived@example.com")
+      refute archived.is_disabled
+      refute Repo.get_by(Portal.Membership, actor_id: archived.id)
     end
 
-    test "deletes previously synced suspended users on a later sync" do
+    test "disables, then re-enables, the actor of a previously synced user" do
       account = account_fixture()
 
       directory =
@@ -917,63 +978,44 @@ defmodule Portal.Google.SyncTest do
           orgunit_sync_enabled: false
         )
 
-      expect_google_group_sync_round(
-        [
-          %{"id" => "active_user", "type" => "USER", "email" => "active@example.com"},
-          %{"id" => "user_to_suspend", "type" => "USER", "email" => "suspend-me@example.com"}
-        ],
-        [
-          %{
-            "id" => "active_user",
-            "primaryEmail" => "active@example.com",
-            "name" => %{"fullName" => "Active User"}
-          },
-          %{
-            "id" => "user_to_suspend",
-            "primaryEmail" => "suspend-me@example.com",
-            "name" => %{"fullName" => "Suspend Me"}
-          }
-        ]
-      )
+      args = %{"account_id" => directory.account_id, "directory_id" => directory.id}
 
-      assert :ok = perform_job(Sync, %{"account_id" => directory.account_id, "directory_id" => directory.id})
+      members = [
+        %{"id" => "active_user", "type" => "USER", "email" => "active@example.com"},
+        %{"id" => "user_to_suspend", "type" => "USER", "email" => "suspend-me@example.com"}
+      ]
 
-      suspended_identity =
-        Repo.get_by!(Portal.ExternalIdentity,
-          directory_id: directory.id,
-          idp_id: "user_to_suspend"
-        )
+      active = %{
+        "id" => "active_user",
+        "primaryEmail" => "active@example.com",
+        "name" => %{"fullName" => "Active User"}
+      }
 
-      suspended_actor = Repo.get_by!(Portal.Actor, id: suspended_identity.actor_id)
+      to_suspend = %{
+        "id" => "user_to_suspend",
+        "primaryEmail" => "suspend-me@example.com",
+        "name" => %{"fullName" => "Suspend Me"}
+      }
 
-      expect_google_group_sync_round(
-        [
-          %{"id" => "active_user", "type" => "USER", "email" => "active@example.com"},
-          %{"id" => "user_to_suspend", "type" => "USER", "email" => "suspend-me@example.com"}
-        ],
-        [
-          %{
-            "id" => "active_user",
-            "primaryEmail" => "active@example.com",
-            "name" => %{"fullName" => "Active User"}
-          },
-          %{
-            "id" => "user_to_suspend",
-            "primaryEmail" => "suspend-me@example.com",
-            "name" => %{"fullName" => "Suspend Me"},
-            "suspended" => true
-          }
-        ]
-      )
+      expect_google_group_sync_round(members, [active, to_suspend])
+      assert :ok = perform_job(Sync, args)
+      identity = Repo.get_by!(Portal.ExternalIdentity, directory_id: directory.id, idp_id: "user_to_suspend")
 
-      assert :ok = perform_job(Sync, %{"account_id" => directory.account_id, "directory_id" => directory.id})
+      expect_google_group_sync_round(members, [active, Map.put(to_suspend, "suspended", true)])
+      assert :ok = perform_job(Sync, args)
 
-      identities = Repo.all(Portal.ExternalIdentity)
-      assert Enum.map(identities, & &1.email) == ["active@example.com"]
-      assert length(Repo.all(Portal.Membership)) == 1
+      assert Repo.get_by!(Portal.ExternalIdentity, id: identity.id)
+      assert length(Repo.all(Portal.Membership)) == 2
+      actor = Repo.get_by!(Portal.Actor, id: identity.actor_id)
+      assert actor.is_disabled
+      assert actor.disabled_by_directory_id == directory.id
 
-      refute Repo.get_by(Portal.ExternalIdentity, id: suspended_identity.id)
-      refute Repo.get_by(Portal.Actor, id: suspended_actor.id)
+      expect_google_group_sync_round(members, [active, to_suspend])
+      assert :ok = perform_job(Sync, args)
+
+      actor = Repo.get_by!(Portal.Actor, id: identity.actor_id)
+      refute actor.is_disabled
+      assert actor.disabled_by_directory_id == nil
     end
 
     test "does not refetch suspended users that appear in multiple groups" do
@@ -1375,6 +1417,28 @@ defmodule Portal.Google.SyncTest do
 
       memberships = Repo.all(Portal.Membership)
       assert length(memberships) == 2
+    end
+
+    test "disables an archived user of another customer domain whose actor the directory created" do
+      account = account_fixture()
+
+      directory =
+        google_directory_fixture(account: account, domain: "example.com", sync_all_domains: true)
+
+      args = %{"account_id" => directory.account_id, "directory_id" => directory.id}
+      user = active_google_user(%{"id" => "user2", "primaryEmail" => "user2@example.co.nz"})
+
+      expect_google_all_domains_sync_round([user])
+      assert :ok = perform_job(Sync, args)
+      identity = Repo.get_by!(Portal.ExternalIdentity, idp_id: "user2")
+
+      expect_google_all_domains_sync_round([Map.put(user, "archived", true)])
+      assert :ok = perform_job(Sync, args)
+
+      actor = Repo.get_by!(Portal.Actor, id: identity.actor_id)
+      assert actor.is_disabled
+      assert actor.disabled_by_directory_id == directory.id
+      assert Repo.get_by(Portal.Membership, actor_id: actor.id)
     end
 
     test "keeps identities when the customer user list is throttled" do
@@ -2507,6 +2571,23 @@ defmodule Portal.Google.SyncTest do
       assert Repo.aggregate(Portal.Membership, :count, :id) == 1
     end
 
+    test "keeps the org unit membership of a suspended user whose actor the directory created" do
+      account = account_fixture()
+      directory = google_directory_fixture(account: account, domain: "example.com")
+      args = %{"account_id" => directory.account_id, "directory_id" => directory.id}
+      user = active_google_user(%{"id" => "ou_user_1", "primaryEmail" => "ou1@example.com"})
+
+      expect_google_org_unit_sync_round([user])
+      assert :ok = perform_job(Sync, args)
+      identity = Repo.get_by!(Portal.ExternalIdentity, idp_id: "ou_user_1")
+
+      expect_google_org_unit_sync_round([Map.put(user, "suspended", true)])
+      assert :ok = perform_job(Sync, args)
+
+      assert Repo.get_by!(Portal.Actor, id: identity.actor_id).is_disabled
+      assert Repo.get_by(Portal.Membership, actor_id: identity.actor_id)
+    end
+
     test "Database upsert helpers cover empty and error branches" do
       now = DateTime.utc_now()
       nonexistent_account_id = Ecto.UUID.generate()
@@ -2622,7 +2703,7 @@ defmodule Portal.Google.SyncTest do
           given_name: nil,
           family_name: nil,
           preferred_username: nil,
-          picture: nil
+          directory_picture: nil
         }
       ]
 
@@ -2684,7 +2765,7 @@ defmodule Portal.Google.SyncTest do
                    given_name: "Recreated",
                    family_name: "User",
                    preferred_username: "recreated@example.com",
-                   picture: nil
+                   directory_picture: nil
                  }
                ])
 
@@ -2726,7 +2807,7 @@ defmodule Portal.Google.SyncTest do
                    given_name: "OIDC",
                    family_name: "User",
                    preferred_username: "oidc@example.com",
-                   picture: nil
+                   directory_picture: nil
                  }
                ])
 
@@ -2767,7 +2848,7 @@ defmodule Portal.Google.SyncTest do
                    given_name: "Old",
                    family_name: "User",
                    preferred_username: "renamed@example.com",
-                   picture: nil
+                   directory_picture: nil
                  },
                  %{
                    idp_id: "new-subject-id",
@@ -2776,7 +2857,7 @@ defmodule Portal.Google.SyncTest do
                    given_name: "New",
                    family_name: "User",
                    preferred_username: "swap@example.com",
-                   picture: nil
+                   directory_picture: nil
                  }
                ])
     end
@@ -2907,6 +2988,49 @@ defmodule Portal.Google.SyncTest do
       assert String.contains?(conn.request_path, "/batch")
 
       respond_with_batch_users(conn, batch_users)
+    end)
+  end
+
+  # No groups and one org unit, "/Engineering", holding `users`.
+  defp expect_google_org_unit_sync_round(users) do
+    Req.Test.expect(APIClient, fn conn ->
+      Req.Test.json(conn, %{"access_token" => "test_token", "expires_in" => 3600})
+    end)
+
+    Req.Test.expect(APIClient, fn conn -> Req.Test.json(conn, %{"groups" => []}) end)
+
+    Req.Test.expect(APIClient, fn conn ->
+      Req.Test.json(conn, %{
+        "organizationUnits" => [
+          %{"orgUnitId" => "ou1", "name" => "Engineering", "orgUnitPath" => "/Engineering"}
+        ]
+      })
+    end)
+
+    Req.Test.expect(APIClient, fn conn -> Req.Test.json(conn, %{"users" => users}) end)
+  end
+
+  # One group, "group1", whose members are `users`, all listed by the customer.
+  defp expect_google_all_domains_sync_round(users) do
+    Req.Test.expect(APIClient, fn conn ->
+      Req.Test.json(conn, %{"access_token" => "test_token", "expires_in" => 3600})
+    end)
+
+    Req.Test.expect(APIClient, fn conn ->
+      Req.Test.json(conn, %{
+        "groups" => [%{"id" => "group1", "name" => "Engineering", "email" => "eng@example.com"}]
+      })
+    end)
+
+    Req.Test.expect(APIClient, fn conn -> Req.Test.json(conn, %{"organizationUnits" => []}) end)
+    Req.Test.expect(APIClient, fn conn -> Req.Test.json(conn, %{"users" => users}) end)
+
+    Req.Test.expect(APIClient, fn conn ->
+      assert String.contains?(conn.request_path, "/groups/group1/members")
+
+      Req.Test.json(conn, %{
+        "members" => Enum.map(users, &%{"id" => &1["id"], "type" => "USER", "email" => &1["primaryEmail"]})
+      })
     end)
   end
 

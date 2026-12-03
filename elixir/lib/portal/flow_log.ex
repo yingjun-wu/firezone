@@ -153,8 +153,8 @@ defmodule Portal.FlowLog do
     field :authorized_at, :utc_datetime_usec
     field :authorization_expires_at, :utc_datetime_usec
 
-    # For device-to-device flows the receiving client has an owner of its own
-    # that these do not record.
+    # For device-to-device flows these do not record the receiving device's
+    # actor.
     field :initiator_actor_id, :binary_id
     field :initiator_actor_email, :string
     field :initiator_actor_name, :string
@@ -242,12 +242,11 @@ defmodule Portal.FlowLog do
     |> validate_outers_match_flow_state()
     |> validate_close_complete()
     |> validate_string_lengths()
-    # Structural, clock-independent backstops only. Flow ordering (flow_start vs
-    # authorized_at / flow_end / now) is intentionally not enforced: endpoint
-    # clocks may be skewed, and skew is surfaced downstream against the trusted
-    # authorized_at / inserted_at pair rather than rejected at ingest. These
-    # duplicate the DB CHECKs because the controller writes via insert_all, which
-    # raises on a CHECK violation instead of returning a 422.
+    |> validate_partition_window()
+    # Flow ordering against authorized_at / flow_end is not enforced because
+    # endpoint clocks may be skewed. These constraints duplicate the DB CHECKs
+    # because the controller writes via insert_all, which raises on a CHECK
+    # violation instead of dropping the record.
     |> check_constraint(:role,
       name: :flow_logs_role_chk,
       message: "must be initiator or responder"
@@ -256,6 +255,33 @@ defmodule Portal.FlowLog do
       name: :flow_logs_protocol_chk,
       message: "must be tcp or udp"
     )
+  end
+
+  # Match the UTC dates guaranteed by PartitionLogTables, including on a fresh
+  # database. A timestamp outside this window must not fail the entire batch.
+  defp validate_partition_window(changeset) do
+    %Date.Range{first: first, last: last} =
+      Portal.Workers.PartitionLogTables.ingestion_dates(Date.utc_today())
+
+    case get_field(changeset, :flow_start) do
+      %DateTime{} = flow_start ->
+        date = DateTime.to_date(flow_start)
+
+        if Date.compare(date, first) == :lt or Date.compare(date, last) == :gt do
+          add_error(
+            changeset,
+            :flow_start,
+            "must be within the ingestion window (%{first} through %{last} UTC)",
+            first: Date.to_iso8601(first),
+            last: Date.to_iso8601(last)
+          )
+        else
+          changeset
+        end
+
+      _ ->
+        changeset
+    end
   end
 
   defp validate_uuids(changeset) do
@@ -283,7 +309,7 @@ defmodule Portal.FlowLog do
   # The gateway counts packets/bytes in u64, but bigint is a signed i64, so a
   # counter above the column max would overflow and raise on insert_all, taking
   # the whole batch with it. It should never happen in normal operation, so the
-  # record is rejected (surfaced as a 422) and an error is logged so we are
+  # record is dropped and an error is logged so we are
   # alerted if it ever does.
   defp validate_counters(changeset) do
     Enum.reduce(@counter_fields, changeset, fn field, cs ->
@@ -321,7 +347,7 @@ defmodule Portal.FlowLog do
   # missing them is malformed. An open (flow_end nil) leaves them nil. Counters
   # may be zero (one-way flows, payload-less packets), so only presence, not a
   # positive value, is required. Mirrors the flow_logs_close_complete DB CHECK,
-  # which would otherwise raise on insert_all instead of returning a 422.
+  # which would otherwise raise on insert_all instead of dropping the record.
   defp validate_close_complete(changeset) do
     case get_field(changeset, :flow_end) do
       nil -> changeset
