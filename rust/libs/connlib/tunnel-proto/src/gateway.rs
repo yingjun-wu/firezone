@@ -420,17 +420,70 @@ impl GatewayState {
         now: Timestamp,
         flow_logs_ingest_token: impl Into<Option<IngestToken>>,
     ) {
-        if self
+        let _ = self.apply_authorization(
+            client,
+            client_ice,
+            gateway_ice,
+            expires_at,
+            resource,
+            use_frostlink,
+            now,
+            flow_logs_ingest_token,
+            false,
+        );
+    }
+
+    /// Install the transport before the host confirms the authorization.
+    pub fn try_create_authorization(
+        &mut self,
+        client: Client,
+        client_ice: IceCredentials,
+        gateway_ice: IceCredentials,
+        expires_at: Option<Timestamp>,
+        resource: ResourceDescription,
+        use_frostlink: bool,
+        now: Timestamp,
+        flow_logs_ingest_token: impl Into<Option<IngestToken>>,
+    ) -> Result<(), crate::AuthorizationInstallError> {
+        self.apply_authorization(
+            client,
+            client_ice,
+            gateway_ice,
+            expires_at,
+            resource,
+            use_frostlink,
+            now,
+            flow_logs_ingest_token,
+            true,
+        )
+    }
+
+    fn apply_authorization(
+        &mut self,
+        client: Client,
+        client_ice: IceCredentials,
+        gateway_ice: IceCredentials,
+        expires_at: Option<Timestamp>,
+        resource: ResourceDescription,
+        use_frostlink: bool,
+        now: Timestamp,
+        flow_logs_ingest_token: impl Into<Option<IngestToken>>,
+        require_responding_relay: bool,
+    ) -> Result<(), crate::AuthorizationInstallError> {
+        if require_responding_relay && self.tun_ip_config.is_none() {
+            return Err(crate::AuthorizationInstallError::TunNotConfigured);
+        }
+        let replaces_key = self
             .peers
             .peer_by_id(&client.id)
-            .is_some_and(|peer| peer.public_key() != client.public_key)
-        {
+            .is_some_and(|peer| peer.public_key() != client.public_key);
+        if replaces_key && !require_responding_relay {
             tracing::debug!("Client reconnected with a new key; clearing its previous state");
 
             self.peers.remove(&client.id);
         }
 
-        let connection = self.node.upsert_connection_with_status(
+        let connection = self.node.upsert_connection_with_relay_policy(
             client.id,
             client.public_key.into(),
             sanstun::StaticSecret::from(Zeroizing::new(client.preshared_key.expose_secret().0)),
@@ -441,7 +494,14 @@ impl GatewayState {
             IceConfig::server_idle(),
             use_frostlink,
             now,
-        );
+            require_responding_relay,
+        )?;
+        if require_responding_relay && connection == snownet::ConnectionUpsert::Failed {
+            return Err(crate::AuthorizationInstallError::InvalidPeerKey);
+        }
+        if replaces_key && require_responding_relay {
+            self.peers.remove(&client.id);
+        }
 
         if connection != snownet::ConnectionUpsert::Reused {
             self.portal.forget(&client.id);
@@ -453,7 +513,11 @@ impl GatewayState {
         }
 
         let result = self.allow_access(&client, flow_logs_ingest_token, expires_at, resource, now);
+        if require_responding_relay {
+            return result.map_err(|_| crate::AuthorizationInstallError::TunNotConfigured);
+        }
         debug_assert!(result.is_ok(), "`allow_access` should never fail");
+        Ok(())
     }
 
     /// `None` disables flow-log attribution for control planes without an ingest service.

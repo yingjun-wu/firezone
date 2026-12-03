@@ -101,6 +101,10 @@ where
         }
     }
 
+    pub(crate) fn has_responding_relay(&self) -> bool {
+        self.inner.values().any(|allocation| allocation.rtt().is_some())
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.inner.is_empty()
     }

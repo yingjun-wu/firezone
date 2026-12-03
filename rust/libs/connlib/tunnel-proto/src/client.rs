@@ -1169,6 +1169,68 @@ impl ClientState {
         flow_logs_ingest_token: impl Into<Option<IngestToken>>,
         now: Timestamp,
     ) -> Result<crate::ResourceAuthorizationStatus> {
+        self.apply_resource_access_authorization(
+            rid,
+            gid,
+            gateway_key,
+            gateway_tun,
+            site_id,
+            preshared_key,
+            client_ice,
+            gateway_ice,
+            use_frostlink,
+            flow_logs_ingest_token,
+            now,
+            false,
+        )
+    }
+
+    /// Keep pending traffic and the prior transport intact until this host can install the authorization.
+    pub fn try_handle_resource_access_authorized(
+        &mut self,
+        rid: ResourceId,
+        gid: GatewayId,
+        gateway_key: PublicKey,
+        gateway_tun: IpConfig,
+        site_id: SiteId,
+        preshared_key: SecretKey,
+        client_ice: IceCredentials,
+        gateway_ice: IceCredentials,
+        use_frostlink: bool,
+        flow_logs_ingest_token: impl Into<Option<IngestToken>>,
+        now: Timestamp,
+    ) -> Result<crate::ResourceAuthorizationStatus> {
+        self.apply_resource_access_authorization(
+            rid,
+            gid,
+            gateway_key,
+            gateway_tun,
+            site_id,
+            preshared_key,
+            client_ice,
+            gateway_ice,
+            use_frostlink,
+            flow_logs_ingest_token,
+            now,
+            true,
+        )
+    }
+
+    fn apply_resource_access_authorization(
+        &mut self,
+        rid: ResourceId,
+        gid: GatewayId,
+        gateway_key: PublicKey,
+        gateway_tun: IpConfig,
+        site_id: SiteId,
+        preshared_key: SecretKey,
+        client_ice: IceCredentials,
+        gateway_ice: IceCredentials,
+        use_frostlink: bool,
+        flow_logs_ingest_token: impl Into<Option<IngestToken>>,
+        now: Timestamp,
+        require_responding_relay: bool,
+    ) -> Result<crate::ResourceAuthorizationStatus> {
         tracing::debug!(%gid, "New resource access authorized");
 
         let resource = self.resources_by_id.get(&rid).context("Unknown resource")?;
@@ -1183,7 +1245,7 @@ impl ClientState {
             return Ok(crate::ResourceAuthorizationStatus::Ignored);
         }
 
-        let connection = self.node.upsert_connection_with_status(
+        let connection = self.node.upsert_connection_with_relay_policy(
             ClientOrGatewayId::Gateway(gid),
             gateway_key,
             sanstun::StaticSecret::from(Zeroizing::new(preshared_key.expose_secret().0)),
@@ -1194,7 +1256,11 @@ impl ClientState {
             snownet::IceConfig::client_idle(),
             use_frostlink,
             now,
-        );
+            require_responding_relay,
+        ).map_err(crate::AuthorizationInstallError::NoTurnServers)?;
+        if require_responding_relay && connection == snownet::ConnectionUpsert::Failed {
+            return Err(crate::AuthorizationInstallError::InvalidPeerKey.into());
+        }
         match connection {
             snownet::ConnectionUpsert::Created | snownet::ConnectionUpsert::Failed => {
                 let conn = ClientOrGatewayId::Gateway(gid);
@@ -1305,25 +1371,99 @@ impl ClientState {
         flow_logs_ingest_token: IngestToken,
         now: Timestamp,
     ) {
+        let _ = self.apply_client_device_access_authorization(
+            cid,
+            client_key,
+            client_tun,
+            preshared_key,
+            local_client_ice,
+            remote_client_ice,
+            ice_role,
+            use_frostlink,
+            client_name,
+            client_slug,
+            resource_id,
+            authorization,
+            flow_logs_ingest_token,
+            now,
+            false,
+        );
+    }
+
+    /// Return an applied transport result before the Edgewall host acknowledges this grant.
+    pub fn try_handle_client_device_access_authorized(
+        &mut self,
+        cid: ClientId,
+        client_key: PublicKey,
+        client_tun: IpConfig,
+        preshared_key: SecretKey,
+        local_client_ice: IceCredentials,
+        remote_client_ice: IceCredentials,
+        ice_role: IceRole,
+        use_frostlink: bool,
+        client_name: String,
+        client_slug: String,
+        resource_id: Option<ResourceId>,
+        authorization: Option<crate::messages::client::ResourceAuthorization>,
+        flow_logs_ingest_token: IngestToken,
+        now: Timestamp,
+    ) -> Result<(), crate::AuthorizationInstallError> {
+        self.apply_client_device_access_authorization(
+            cid,
+            client_key,
+            client_tun,
+            preshared_key,
+            local_client_ice,
+            remote_client_ice,
+            ice_role,
+            use_frostlink,
+            client_name,
+            client_slug,
+            resource_id,
+            authorization,
+            flow_logs_ingest_token,
+            now,
+            true,
+        )
+    }
+
+    fn apply_client_device_access_authorization(
+        &mut self,
+        cid: ClientId,
+        client_key: PublicKey,
+        client_tun: IpConfig,
+        preshared_key: SecretKey,
+        local_client_ice: IceCredentials,
+        remote_client_ice: IceCredentials,
+        ice_role: IceRole,
+        use_frostlink: bool,
+        client_name: String,
+        client_slug: String,
+        resource_id: Option<ResourceId>,
+        authorization: Option<crate::messages::client::ResourceAuthorization>,
+        flow_logs_ingest_token: IngestToken,
+        now: Timestamp,
+        require_responding_relay: bool,
+    ) -> Result<(), crate::AuthorizationInstallError> {
         tracing::debug!(%cid, "New device access authorized");
 
         let Some(local_tun) = self.tun_config.current().map(|c| c.ip) else {
             tracing::debug!("Ignoring device access authorization: no TUN configuration");
 
-            return;
+            return Err(crate::AuthorizationInstallError::TunNotConfigured);
         };
 
-        if self
+        let replaces_key = self
             .node
             .remote_public_key(&ClientOrGatewayId::Client(cid))
-            .is_some_and(|key| key != client_key)
-        {
+            .is_some_and(|key| key != client_key);
+        if replaces_key && !require_responding_relay {
             tracing::debug!(%cid, "Peer reconnected with a new key; forgetting its previous session");
 
             self.cleanup_connected_client(&cid);
         }
 
-        let connection = self.node.upsert_connection_with_status(
+        let connection = self.node.upsert_connection_with_relay_policy(
             ClientOrGatewayId::Client(cid),
             client_key,
             sanstun::StaticSecret::from(Zeroizing::new(preshared_key.expose_secret().0)),
@@ -1334,7 +1474,14 @@ impl ClientState {
             snownet::IceConfig::client_default(),
             use_frostlink,
             now,
-        );
+            require_responding_relay,
+        ).map_err(crate::AuthorizationInstallError::NoTurnServers)?;
+        if require_responding_relay && connection == snownet::ConnectionUpsert::Failed {
+            return Err(crate::AuthorizationInstallError::InvalidPeerKey);
+        }
+        if replaces_key && require_responding_relay {
+            self.cleanup_connected_client(&cid);
+        }
 
         if connection != snownet::ConnectionUpsert::Reused {
             let conn = ClientOrGatewayId::Client(cid);
@@ -1397,6 +1544,8 @@ impl ClientState {
                 tracing::debug!(%cid, "Failed to route buffered packet: {e:#}");
             }
         }
+
+        Ok(())
     }
 
     fn authorize_peer_through_pool(

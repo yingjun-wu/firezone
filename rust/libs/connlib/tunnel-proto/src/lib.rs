@@ -67,6 +67,17 @@ pub use unroutable_packet::UnroutablePacket;
 // their consumers into `connlib-model` so this crate can expose only the
 // state-machine API.
 
+/// A relay-required host authorization could not install its transport.
+#[derive(Debug, thiserror::Error)]
+pub enum AuthorizationInstallError {
+    #[error(transparent)]
+    NoTurnServers(#[from] snownet::NoTurnServers),
+    #[error("Invalid WireGuard peer key")]
+    InvalidPeerKey,
+    #[error("TUN device is not configured")]
+    TunNotConfigured,
+}
+
 /// Outcome of applying a resource authorization to the native client state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResourceAuthorizationStatus {

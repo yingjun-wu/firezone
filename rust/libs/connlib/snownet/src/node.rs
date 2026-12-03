@@ -127,6 +127,11 @@ pub struct Node<TId, RId> {
 #[error("Connection is still establishing")]
 pub struct StillConnecting;
 
+/// No relay has answered discovery, so a relay-required upsert must be retried.
+#[derive(thiserror::Error, Debug)]
+#[error("No responding TURN relay")]
+pub struct NoTurnServers;
+
 /// Whether an upsert installed a new transport or reused the current one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionUpsert {
@@ -365,6 +370,37 @@ where
         use_frostlink: bool,
         now: Timestamp,
     ) -> ConnectionUpsert {
+        self.upsert_connection_with_relay_policy(
+            cid,
+            remote,
+            preshared_key,
+            local_creds,
+            remote_creds,
+            ice_role,
+            default_ice_config,
+            idle_ice_config,
+            use_frostlink,
+            now,
+            false,
+        )
+            .expect("ordinary connections can wait for a relay")
+    }
+
+    /// When a responding relay is required, retain the old transport until a replacement can be installed.
+    pub fn upsert_connection_with_relay_policy(
+        &mut self,
+        cid: TId,
+        remote: sanstun::PublicKey,
+        preshared_key: sanstun::StaticSecret,
+        local_creds: Credentials,
+        remote_creds: Credentials,
+        ice_role: IceRole,
+        default_ice_config: IceConfig,
+        idle_ice_config: IceConfig,
+        use_frostlink: bool,
+        now: Timestamp,
+        require_responding_relay: bool,
+    ) -> Result<ConnectionUpsert, NoTurnServers> {
         self.last_now = now;
 
         let local_creds = local_creds.into();
@@ -422,20 +458,19 @@ where
                 c.initiate_wg_session(&mut self.allocations, &mut self.buffered_transmits, now);
             }
 
-            return ConnectionUpsert::Reused;
+            return Ok(ConnectionUpsert::Reused);
         }
 
-        // The new connection can now be installed. Old events must not be interpreted
-        // as events for a different transport that happens to use the same ID.
-        self.discard_connection_events(cid);
-        self.observations.begin(cid, !use_frostlink, now);
-        let existing = self.connections.remove_established(&cid, now);
-
-        if let Some(existing) = existing {
-            let current_local = existing.agent.local_ufrag();
-            tracing::info!(?current_local, new_local = ?local_creds, remote = ?remote_creds, current_index = %existing.tunnel.id(), "Replacing existing connection");
-        } else {
-            tracing::info!(local = ?local_creds, remote = ?remote_creds, "Creating new connection");
+        if require_responding_relay && !self.allocations.has_responding_relay() {
+            return Err(NoTurnServers);
+        }
+        if !require_responding_relay {
+            if let Some(existing) = self.retire_for_upsert(cid, use_frostlink, now) {
+                let current_local = existing.agent.local_ufrag();
+                tracing::info!(?current_local, new_local = ?local_creds, remote = ?remote_creds, current_index = %existing.tunnel.id(), "Replacing existing connection");
+            } else {
+                tracing::info!(local = ?local_creds, remote = ?remote_creds, "Creating new connection");
+            }
         }
 
         let mut agent = if use_frostlink {
@@ -464,11 +499,16 @@ where
             Err(e) => {
                 tracing::info!("Connection failed (invalid WireGuard peer key: {e})");
                 record_connection_failed("InvalidPeerKey", agent_kind);
-                self.pending_events.push_back(Event::ConnectionFailed(cid));
+                if !require_responding_relay {
+                    self.pending_events.push_back(Event::ConnectionFailed(cid));
+                }
 
-                return ConnectionUpsert::Failed;
+                return Ok(ConnectionUpsert::Failed);
             }
         };
+        if require_responding_relay {
+            drop(self.retire_for_upsert(cid, use_frostlink, now));
+        }
         tracing::debug!(index = %connection.tunnel.id(), "Created WireGuard tunnel");
 
         connection.assign_relay(cid, &mut self.allocations, &mut self.pending_events, now);
@@ -506,7 +546,18 @@ where
         for candidate in self.buffered_candidates.drain(&cid).collect::<Vec<_>>() {
             self.add_remote_candidate(cid, candidate, now);
         }
-        ConnectionUpsert::Created
+        Ok(ConnectionUpsert::Created)
+    }
+
+    fn retire_for_upsert(
+        &mut self,
+        cid: TId,
+        use_frostlink: bool,
+        now: Timestamp,
+    ) -> Option<Connection<RId>> {
+        self.discard_connection_events(cid);
+        self.observations.begin(cid, !use_frostlink, now);
+        self.connections.remove_established(&cid, now)
     }
 
     /// Discard events and STUN associations that belong to a retired transport.
@@ -2771,6 +2822,33 @@ mod tests {
     use super::*;
 
     const T0: Timestamp = Timestamp::UNIX_EPOCH;
+
+    #[test]
+    fn relay_required_replacement_preserves_the_old_transport_until_discovery() {
+        let mut node = Node::<u32, u32>::new([7; 32], T0, crate::test_anchor());
+        let private = || sanstun::StaticSecret::from(Zeroizing::new([31; 32]));
+        let key = sanstun::PublicKey::from([9; 32]);
+        let replacement = sanstun::PublicKey::from([19; 32]);
+        let upsert = |node: &mut Node<u32, u32>, remote, require_relay| {
+            node.upsert_connection_with_relay_policy(
+                1,
+                remote,
+                private(),
+                Credentials { username: "local".into(), password: "one".into() },
+                Credentials { username: "remote".into(), password: "two".into() },
+                IceRole::Controlling,
+                IceConfig::client_default(),
+                IceConfig::client_idle(),
+                false,
+                T0,
+                require_relay,
+            )
+        };
+        assert_eq!(upsert(&mut node, key, false).unwrap(), ConnectionUpsert::Created);
+        assert_eq!(upsert(&mut node, key, true).unwrap(), ConnectionUpsert::Reused);
+        assert!(matches!(upsert(&mut node, replacement, true), Err(NoTurnServers)));
+        assert_eq!(node.remote_public_key(&1), Some(key));
+    }
 
     #[test]
     fn private_key_tracks_interface_identity_across_resets() {

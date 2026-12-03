@@ -16,7 +16,7 @@ pub use crypto::{
     PendingEncapsulate,
 };
 pub use node::{
-    ConnectionPath, ConnectionUpsert, Credentials, Event, IceConfig, IceRole, Node, RoutingLoop,
+    ConnectionPath, ConnectionUpsert, Credentials, Event, IceConfig, IceRole, NoTurnServers, Node, RoutingLoop,
     StillConnecting, Transmit, UnknownConnection,
 };
 pub use relay_client_proto::RelaySocket;
